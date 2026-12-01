@@ -64,10 +64,32 @@ const PARALLAX_GAIN = 1.5
  */
 // Mostly single glyphs (`char`: starts per glyph per second); now and then a whole streak (`rate`).
 const RAIN_GLITCH = { rate: 0.22, char: 0.2, ms: [50, 150], step: [20, 40], split: [0.1, 0.24], wide: [0.5, 0.8], wideP: 0.12, tear: [8, 28] }
+/**
+ * The 3D constellation (drawConstellation): `points` scattered through depth `depth` (parallax
+ * units, like DEPTH), each linked to its `neighbours` nearest in 3D (depth weighted by
+ * `depthWeight` px per unit) up to `maxLink` × the screen. Line width/alpha and dot size go
+ * from far to near; `pulses` dots run along the links.
+ */
+const CONSTELLATION = {
+  points: 120,
+  depth: [4, 170],
+  neighbours: 2,
+  depthWeight: 3,
+  maxLink: 0.2,
+  lineW: [0.8, 1.6],
+  lineA: [0.3, 0.75],
+  dot: [5, 14],
+  pulses: 6,
+  /** Share of the points that land under the big terminal (hidden there) that are moved out to the visible edges. */
+  avoidStage: 1
+}
+
+// The far plane falls behind the circuit board (drawn under it, deep in the parallax): more of
+// it, and bright enough to see through the board's traces.
 const RAIN_PLANES = [
-  { share: 0.22, size: 10, step: 11, alpha: 0.24, speed: 0.55, depth: 14, glow: false },
-  { share: 0.43, size: 14, step: 15, alpha: 0.75, speed: 1, depth: 52, glow: true },
-  { share: 0.35, size: 21, step: 22, alpha: 1, speed: 1.6, depth: 110, glow: true }
+  { share: 0.38, size: 10, step: 11, alpha: 0.4, speed: 0.5, depth: 8, glow: false },
+  { share: 0.34, size: 14, step: 15, alpha: 0.75, speed: 1, depth: 52, glow: true },
+  { share: 0.28, size: 21, step: 22, alpha: 1, speed: 1.6, depth: 110, glow: true }
 ]
 
 function rng(seed: number) {
@@ -129,7 +151,24 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   /** The blurred far board, drawn on its own so it can move less than the near one. */
   let farLayer: HTMLCanvasElement | null = null
   /** Floating fragments of circuit board, each at its own depth (sorted far to near). */
-  let pieces: { c: HTMLCanvasElement; x: number; y: number; rot: number; dpx: number; bob: number; per: number; ph: number }[] = []
+  /**
+   * pull: while the open pit has hold of it (offset from home, velocity, depth, tumble); gone:
+   * sunk, waiting to be rebuilt at home (back: how far that's got, 0-1).
+   */
+  type Piece = {
+    c: HTMLCanvasElement
+    x: number
+    y: number
+    rot: number
+    dpx: number
+    bob: number
+    per: number
+    ph: number
+    pull?: { dx: number; dy: number; vx: number; vy: number; z: number; ang: number; va: number }
+    gone?: boolean
+    back?: number
+  }
+  let pieces: Piece[] = []
   /** Viewport size; W/H are the layer space, bigger by OVERSCAN on every side for parallax. */
   let VW = 0
   let VH = 0
@@ -171,7 +210,8 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
    */
   let rain: { x: number; y: number; v: number; len: number; chars: string[]; z: number; gUntil: number; gNext: number; gDx: number; gA: number; gB: number; gT: number; gW: boolean; cU: number[]; cDx: number[]; cT: number[]; cW: boolean[]; free?: Float32Array }[] = []
   type Drop = (typeof rain)[number]
-  let freed = 0
+  /** Let-go drops per plane (each plane its own cap, so one busy plane can't starve the rest). */
+  const freed = [0, 0, 0]
   let rings: { x: number; y: number; age: number }[] = []
   let sweepY = -1
   let nextSweep = 0
@@ -184,8 +224,8 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   // ---------------------------------------------------------------- static layer
 
   /** One broken fragment of circuit board: a chipped plate with its own traces, buses and chips. */
-  type Shape = 'shard' | 'ell' | 'strip' | 'fracture' | 'connector' | 'round' | 'chipped'
-  const SHAPES: Shape[] = ['shard', 'shard', 'ell', 'strip', 'fracture', 'fracture', 'connector', 'round', 'chipped']
+  type Shape = 'shard' | 'ell' | 'strip' | 'fracture' | 'connector' | 'chipped'
+  const SHAPES: Shape[] = ['shard', 'shard', 'ell', 'strip', 'fracture', 'fracture', 'connector', 'chipped']
 
   /** A ragged break line from (x0,y0) to (x1,y1): what's left where a board snapped. */
   function breakLine(path: Path2D, r: () => number, x0: number, y0: number, x1: number, y1: number, rough: number): void {
@@ -268,10 +308,6 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
         p.lineTo(0, h - th)
         break
       }
-      case 'round': {
-        p.ellipse(w / 2, h / 2, w / 2, h / 2, 0, 0, Math.PI * 2)
-        break
-      }
       default: {
         const cut = () => 6 + r() * 22
         const [a1, a2, a3, a4] = [cut(), cut(), cut(), cut()]
@@ -299,7 +335,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     if (shape === 'strip') {
       w = (260 + r() * 360) * big
       h = 34 + r() * 50
-    } else if (shape === 'round') h = w = (110 + r() * 200) * big
+    }
     const b = 0.3 + 0.7 * z
     // Depth of field focused up front: the farther a piece, the softer; near pieces are crisp.
     const blur = z < 0.55 ? ((0.55 - z) / 0.55) * 4.5 : 0
@@ -431,19 +467,22 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     // A cluster of near pieces down the left: the stack shows a lot of board between its
     // thumbnails, so close fragments there make the depth obvious.
     const side = document.querySelector('.sidebar')?.getBoundingClientRect().width ?? 300
-    for (let i = 0; i < 7; i++) {
-      const z = 0.72 + r() * 0.26
+    // Spread through depth (neighbours alternate near / far), not all at one depth: stacked at
+    // the same depth they just overlapped into a mess; apart, the parallax separates them.
+    const SIDE_Z = [0.9, 0.35, 0.7, 0.15, 0.95, 0.5]
+    SIDE_Z.forEach((z0, i) => {
+      const z = z0 + (r() - 0.5) * 0.08
       list.push({
         c: makePiece(r, z),
         x: OVERSCAN + r() * side,
-        y: OVERSCAN + ((i + r()) / 7) * (H - 2 * OVERSCAN),
+        y: OVERSCAN + ((i + 0.2 + r() * 0.6) / SIDE_Z.length) * (H - 2 * OVERSCAN),
         rot: (r() - 0.5) * 0.3,
         dpx: 4 + 126 * z,
         bob: 2 + 6 * z,
         per: 8000 + r() * 9000,
         ph: r() * Math.PI * 2
       })
-    }
+    })
     // Each piece's tilt baked into its picture once, so a frame only places it (no transform per piece).
     for (const p of list) {
       if (!p.rot) continue
@@ -464,12 +503,102 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   }
 
   /** Draw the pieces whose depth falls in [lo, hi), so they interleave with the rain planes. */
+  /**
+   * Near pieces over the open pit are dragged in like everything else (only while it's open: the
+   * rain's always-on field would slowly empty the board around the terminal). Heavier than the
+   * rain: `grip` and `speed` scale PHYS's, `sink` its sinking, `spin` the tumble they pick up.
+   * Sunk ones are rebuilt at home (fading in over `back` s) once the pit has shut.
+   */
+  const PIECE_PULL = { grip: 0.45, speed: 0.6, sink: 0.8, spin: 1.4, back: 0.8 }
+  let pieceDt = 0
+  function pullPiece(p: Piece, hx: number, hy: number, box: [number, number, number, number] | null, dt: number): void {
+    if (box) {
+      const R0 = 0.5 * Math.max(box[2], box[3]) * (1 - PIT_TUNNEL.margin)
+      const scx = box[0] + box[2] / 2
+      const scy = box[1] + box[3] / 2
+      const ps = (p.pull ??= { dx: 0, dy: 0, vx: 0, vy: 0, z: 1, ang: 0, va: 0 })
+      const rx = hx + ps.dx - scx
+      const ry = hy + ps.dy - scy
+      const r = Math.hypot(rx, ry) || 1
+      const w = Math.pow(Math.max(0, 1 - r / (PHYS.field * R0)), PHYS.falloff)
+      const uin = PHYS.inFloor + PHYS.inSpeed * PIECE_PULL.speed * Math.pow(w, 0.7)
+      const ut = PHYS.swirl * uin
+      const k = 1 - Math.exp(-PHYS.grip * PIECE_PULL.grip * w * dt)
+      ps.vx += ((-rx / r) * uin + (-ry / r) * ut - ps.vx) * k
+      ps.vy += ((-ry / r) * uin + (rx / r) * ut - ps.vy) * k
+      ps.dx += ps.vx * dt
+      ps.dy += ps.vy * dt
+      ps.z += ps.z * PHYS.sinkRate * PIECE_PULL.sink * Math.pow(w, 1.3) * dt
+      ps.va += (PIECE_PULL.spin * w - ps.va) * (1 - Math.exp(-2 * dt))
+      ps.ang += ps.va * dt
+      if (ps.z > 8 || Math.exp(-PHYS.fadeZ * (ps.z - 1)) < 0.03) {
+        p.pull = undefined
+        p.gone = true
+      }
+      // Never got hold of it: nothing to keep.
+      else if (w <= 0.001 && ps.z < 1.001 && Math.hypot(ps.dx, ps.dy) < 0.5) p.pull = undefined
+      return
+    }
+    // Shut: sunk ones are rebuilt at home; ones it tugged at (but didn't take) settle back.
+    if (p.gone) {
+      p.back = Math.min(1, (p.back ?? 0) + dt / PIECE_PULL.back)
+      if (p.back >= 1) p.gone = p.back = undefined
+      return
+    }
+    const ps = p.pull
+    if (!ps) return
+    if (ps.z > 1.3) {
+      p.pull = undefined
+      p.gone = true
+      return
+    }
+    const e = Math.exp(-3 * dt)
+    ps.dx *= e
+    ps.dy *= e
+    ps.ang *= e
+    ps.z = 1 + (ps.z - 1) * e
+    ps.vx = ps.vy = ps.va = 0
+    if (Math.hypot(ps.dx, ps.dy) < 0.5 && ps.z < 1.002) p.pull = undefined
+  }
   function drawPieces(now: number, lo: number, hi: number): void {
+    // The pit's box while it's open (near pieces get pulled), once per pass.
+    const box = !reduced && pit > 0.05 && pitBox ? pitBox : null
+    if (lo === DEPTH.near) pieceDt = Math.min(0.05, (now - (pieceLast || now)) / 1000)
+    if (lo === DEPTH.near) pieceLast = now
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     for (const p of pieces) {
       if (p.dpx < lo || p.dpx >= hi) continue
       const [ox, oy] = offset(p.dpx)
       const by = Math.sin((now / p.per) * Math.PI * 2 + p.ph) * p.bob
+      if (p.dpx >= DEPTH.near && (box || p.pull || p.gone)) {
+        // Its home on screen (CSS px).
+        const hx = p.x - OVERSCAN - px * p.dpx
+        const hy = p.y + by - OVERSCAN - py * p.dpx
+        pullPiece(p, hx, hy, box, pieceDt)
+        if (p.gone && !p.back) continue
+        const ps = p.pull
+        if (p.gone || ps) {
+          // Rebuilding (fading in, a little small), or caught: in perspective toward the sink.
+          const b = p.back ?? 1
+          const z = ps?.z ?? 1
+          let cx = hx + (ps?.dx ?? 0)
+          let cy = hy + (ps?.dy ?? 0)
+          if (ps && box) {
+            const scx = box[0] + box[2] / 2
+            const scy = box[1] + box[3] / 2
+            cx = scx + (cx - scx) / z
+            cy = scy + (cy - scy) / z
+          }
+          const s = (0.92 + 0.08 * b) / z
+          const ang = ps?.ang ?? 0
+          ctx.globalAlpha = b * Math.exp(-PHYS.fadeZ * (z - 1))
+          ctx.setTransform(s * Math.cos(ang), s * Math.sin(ang), -s * Math.sin(ang), s * Math.cos(ang), cx * dpr, cy * dpr)
+          ctx.drawImage(p.c, -p.c.width / 2, -p.c.height / 2)
+          ctx.globalAlpha = 1
+          ctx.setTransform(1, 0, 0, 1, 0, 0)
+          continue
+        }
+      }
       // Device pixels, untransformed: the tilt is already in its picture (see buildPieces).
       const x = ox + p.x * dpr - p.c.width / 2
       const y = oy + (p.y + by) * dpr - p.c.height / 2
@@ -483,6 +612,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       }
     }
   }
+  let pieceLast = 0
 
   function build(): void {
     VW = window.innerWidth
@@ -494,6 +624,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     canvas.height = Math.round(VH * dpr)
     canvas.style.width = `${VW}px`
     canvas.style.height = `${VH}px`
+    buildConstellation()
 
     const r = rng(0x5eed ^ (W * 31 + H))
     const area = (W * H) / 1e6
@@ -807,6 +938,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     drawPieces(now, 0, 14)
     drawRain(dt, 0)
     drawPieces(now, 14, DEPTH.near)
+    drawConstellation(dt, false)
     drawBase()
     depth(DEPTH.near)
 
@@ -882,6 +1014,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     drawRings(now, dt)
     drawPieces(now, DEPTH.near, 52)
     drawRain(dt, 1)
+    drawConstellation(dt, true)
     drawPieces(now, 52, 110)
     drawRain(dt, 2)
     drawPieces(now, 110, Infinity)
@@ -897,7 +1030,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     }
     drawBurstLayer(now)
     drawWave(now, dt)
-    drawShatter(dt)
+    drawShatter()
     drawGlitch(now)
     drawField(now)
     elementGlitch(now)
@@ -978,6 +1111,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     if (pitSprites.length >= PIT.sprites) {
       // Last, the smoke (~100ms of noise), so the first throw doesn't pay for it either.
       if (!pitSmoke.length && !smokeLoading) buildSmokeSvg()
+      if (!puffBody.length && !puffLoading) buildPuffSvg()
       if (!flushAtlas.length) buildFlushAtlas()
       return
     }
@@ -1303,13 +1437,70 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
    * pull and spiralled down into the intake, and a few glyphs tumbling off. ~110 small shapes.
    */
   /** minR: the size it plays at however small the window has got by then (px). */
-  const BURST = { ms: 1000, cols: 5, rows: 3, sparks: 60, glyphs: 9, ring: 4, flash: 4, minR: 80 }
+  const BURST = { ms: 2400, cols: 5, rows: 3, sparks: 44, glyphs: 9, puffs: 36, ring: 4.5, light: 3, minR: 80 }
+  /**
+   * The smoke: puffs of the pit's own smoke texture thrown out by the blast, then taken by the
+   * pit's current like the rain (drawFreeDrop): pulled in and swirled round, sinking in depth and
+   * drawn in perspective toward the sink, stretched along their flow. Hot (lit, tinted) at first,
+   * dark smoke after.
+   */
+  type Puff = { x: number; y: number; vx: number; vy: number; z: number; r: number; t0: number; life: number; rot: number; seed: number; img: number }
+  /**
+   * The smoke's own puffs (not the pit's ring of mist): 4 billows from the browser's fractal noise
+   * (5 octaves), each a lumpy blob, dense in the middle and wispy at the edge, in two versions:
+   * its dark body, and the rim on one side (+x) lit, so a puff turned to face the light reads
+   * as a rounded billow lit from there rather than a flat sheet.
+   */
+  let puffBody: HTMLCanvasElement[] = []
+  let puffRim: HTMLCanvasElement[] = []
+  let puffLoading = false
+  function buildPuffSvg(): void {
+    puffLoading = true
+    const N = 128
+    const [lr, lg, lb] = [Math.min(255, ar + 60), Math.min(255, ag + 40), Math.min(255, ab + 60)].map((c) => (c / 255).toFixed(3))
+    const [dr, dg, db] = FOG_RGB.map((c) => (c / 255).toFixed(3))
+    // Masks: the body a soft disc a little off-round; the rim a crescent hugging its +x side.
+    const body = "<radialGradient id='g' cx='0.5' cy='0.5' r='0.5'><stop offset='0' stop-color='#fff'/><stop offset='0.55' stop-color='#fff' stop-opacity='0.85'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient>"
+    const rim = "<radialGradient id='g' cx='0.36' cy='0.5' r='0.62'><stop offset='0.45' stop-color='#fff' stop-opacity='0'/><stop offset='0.72' stop-color='#fff' stop-opacity='1'/><stop offset='0.86' stop-color='#fff' stop-opacity='0.5'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient>"
+    const make = (seed: number, mask: string, rgb: string[], gain: string) =>
+      `<svg xmlns='http://www.w3.org/2000/svg' width='${N}' height='${N}'><defs>` +
+      `<filter id='f' x='0' y='0' width='100%' height='100%'><feTurbulence type='fractalNoise' baseFrequency='0.045' numOctaves='5' seed='${seed}'/>` +
+      `<feColorMatrix type='matrix' values='0 0 0 0 ${rgb[0]}  0 0 0 0 ${rgb[1]}  0 0 0 0 ${rgb[2]}  ${gain}'/></filter>${mask}<mask id='m'><rect width='100%' height='100%' fill='url(#g)'/></mask></defs>` +
+      `<rect width='100%' height='100%' filter='url(#f)' mask='url(#m)'/></svg>`
+    const load = (svg: string, done: (c: HTMLCanvasElement) => void) => {
+      const img = new Image()
+      img.onload = () => {
+        const c = document.createElement('canvas')
+        c.width = c.height = N
+        c.getContext('2d')!.drawImage(img, 0, 0)
+        done(c)
+      }
+      img.src = `data:image/svg+xml,${encodeURIComponent(svg)}`
+    }
+    const bodies: HTMLCanvasElement[] = []
+    const rims: HTMLCanvasElement[] = []
+    let left = 8
+    const fin = () => {
+      if (--left === 0) {
+        puffBody = bodies
+        puffRim = rims
+      }
+    }
+    for (let i = 0; i < 4; i++) {
+      const seed = 23 + i * 17
+      load(make(seed, body, [dr, dg, db], '3 0 0 0 -0.9'), (c) => ((bodies[i] = c), fin()))
+      load(make(seed, rim, [lr, lg, lb], '3.4 0 0 0 -1.3'), (c) => ((rims[i] = c), fin()))
+    }
+  }
+  let puffs: Puff[] = []
+  /** The burst's flash right now (0..1), for the shards to catch; and when it last drew. */
+  let burstFlash = 0
+  let burstLast = 0
   type Bit = { x: number; y: number; vx: number; vy: number; rot: number; vr: number; w: number; h: number; life: number; ch: string }
   /** A piece of the window: a triangle (pts, about its centre) that tumbles about one axis. */
   type Shard = Bit & { pts: number[]; tumble: number; vt: number }
   let burstAt = 0
-  /** This burst's shockwave: its noise seed, tilt and squash. */
-  let waveSeed = 0
+  /** This burst's shockwave: its tilt and squash. */
   let waveTilt = 0
   let waveAsp = 1
   let burstBits: Shard[] = []
@@ -1384,7 +1575,6 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   }
   function startBurst(ox: number, oy: number): void {
     burstAt = fxBurst.at
-    waveSeed = rand() * 50
     waveTilt = rand() * Math.PI
     waveAsp = 0.75 + rand() * 0.25
     burstTint = hexRgb(fxBurst.color) ?? [ar, ag, ab]
@@ -1400,8 +1590,178 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     burstBits = many ? shatter(fxBurst.corners, ox, oy, k) : []
     burstSparks = Array.from({ length: Math.round(BURST.sparks * many) }, () => fling([380, 1100], [0.25, 0.6], [0, 0], [0, 0]))
     burstGlyphs = Array.from({ length: Math.round(BURST.glyphs * many) }, () => fling([90, 260], [0.3, 0.55], [0, 0], [0, 0], GLYPHS[Math.floor(rand() * GLYPHS.length)]))
+    // The smoke: thrown out from round the middle (the outer puffs a beat later and faster), so it
+    // billows unevenly before the current takes it.
+    const R = Math.max(fxBurst.r, BURST.minR)
+    puffs = Array.from({ length: reduced ? 4 : BURST.puffs }, (_, i) => {
+      const outer = i / BURST.puffs
+      const a = rand() * Math.PI * 2
+      const sp = R * (0.5 + 1.3 * outer) * (0.6 + 0.7 * rand())
+      return {
+        x: x + (rand() - 0.5) * R * 0.3,
+        y: y + (rand() - 0.5) * R * 0.3,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp * waveAsp,
+        // Layered in depth: further ones smaller, slower and darker, parting with the parallax.
+        z: 1 + rand() * 1.2,
+        r: R * (0.18 + 0.22 * rand()) * (1.15 - 0.3 * outer),
+        // Born from the middle out over the first quarter second.
+        t0: outer * 0.22 + rand() * 0.04,
+        // Gone (faded) well before the burst ends, so nothing is cut off.
+        life: Math.min(1.4 + rand() * 0.6, BURST.ms / 1000 - 0.15 - (outer * 0.22 + 0.04)),
+        rot: rand() * Math.PI * 2,
+        seed: rand() * 100,
+        img: Math.floor(rand() * 4)
+      }
+    })
+    // Back to front, so the near ones overlap the far ones.
+    puffs.sort((p, q) => q.z - p.z)
+    // A little of it stays behind, circling in the abyss.
+    leaveSmoke(x, y, R)
   }
-  /** The burst's light (pop, flash, ring), on its own canvas whose top-left is (ox, oy) on screen. */
+  /** The pit's current where smoke is drawn: its sink and reach (screen px). */
+  type PuffField = { sx: number; sy: number; Rf: number; R0: number; t: number }
+  function puffField(now: number): PuffField {
+    const box = pullBox(now)
+    const R0 = box ? 0.5 * Math.max(box[2], box[3]) * (1 - PIT_TUNNEL.margin) : Math.max(fxBurst.r, BURST.minR) * 4
+    return { sx: box ? box[0] + box[2] / 2 : fxBurst.x, sy: box ? box[1] + box[3] / 2 : fxBurst.y, Rf: PHYS.field * R0 * 1.15, R0, t: now / 1000 }
+  }
+  /**
+   * One smoke puff, stepped and drawn (the burst's and the abyss's own): taken by the pit's
+   * current like the rain (drawFreeDrop), pulled in and round, faster near the middle, churned,
+   * sinking in depth and drawn in perspective toward the sink; stretched a little along its flow;
+   * swelling and fading in, fading out over the last 40% of its life. Its dark body darkens the
+   * pit; its lit rim (rimA) is turned to face the light at (lx, ly). Positions are on screen,
+   * drawn offset by the canvas's top-left (ox, oy).
+   */
+  function drawPuff(b: CanvasRenderingContext2D, p: Puff, age: number, dt: number, f: PuffField, ox: number, oy: number, lx: number, ly: number, rimA: number, bodyA: number, orbit = false): void {
+    // Any push it started with dies off; the current takes over.
+    const drag = Math.exp(-3 * dt)
+    p.vx *= drag
+    p.vy *= drag
+    const rx = p.x - f.sx
+    const ry = p.y - f.sy
+    const r = Math.hypot(rx, ry) || 1
+    const w = Math.pow(Math.max(0, 1 - r / f.Rf), PHYS.falloff) * Math.min(1, age / 0.25)
+    if (w > 0.001) {
+      // Lingering smoke (orbit) mostly circles: a weak pull in, so it hangs in the throat.
+      const uin = (PHYS.inFloor + PHYS.inSpeed * 0.7 * Math.pow(w, 0.7)) * (orbit ? 0.15 : 1)
+      const ut = (PHYS.swirl + (PHYS.swirlIn - PHYS.swirl) * w) * uin * 1.3
+      const ux = (-rx / r) * uin + (-ry / r) * ut
+      const uy = (-ry / r) * uin + (rx / r) * ut
+      const k = 1 - Math.exp(-PHYS.grip * 0.6 * w * dt)
+      p.vx += (ux - p.vx) * k
+      p.vy += (uy - p.vy) * k
+      const [cx, cy] = curl(p.x * PHYS.turbScale, p.y * PHYS.turbScale, f.t * PHYS.turbRate + p.seed)
+      const tw = PHYS.turb * 0.6 * Math.pow(w, 0.6) * dt
+      p.vx += cx * tw
+      p.vy += cy * tw
+      if (!orbit || p.z < 1.8) p.z += p.z * PHYS.sinkRate * (orbit ? 0.08 : 0.55) * Math.pow(w, 1.3) * dt
+    }
+    p.x += p.vx * dt
+    p.y += p.vy * dt
+    // In perspective toward the sink, by its depth.
+    const qx = f.sx + (p.x - f.sx) / p.z - ox
+    const qy = f.sy + (p.y - f.sy) / p.z - oy
+    const u = age / p.life
+    // Swells from a fraction of its size and fades in: no cloud snapping on at once.
+    const grow = 0.15 + 0.85 * (1 - Math.pow(1 - Math.min(1, age / 0.3), 3))
+    const rad = (p.r * grow) / p.z
+    const v = Math.hypot(p.vx, p.vy)
+    const stretch = 1 + Math.min(0.6, 0.0025 * v)
+    const ang = Math.atan2(p.vy, p.vx)
+    const fadeOut = Math.min(1, (1 - u) / 0.4)
+    const fin = Math.min(1, age / 0.25)
+    const life = fin * fin * (3 - 2 * fin) * fadeOut * fadeOut * (3 - 2 * fadeOut) * Math.exp(-PHYS.fadeZ * (p.z - 1))
+    const body = puffBody.length ? puffBody[p.img] : pitSmoke[0]
+    const rim = puffRim.length ? puffRim[p.img] : null
+    b.save()
+    b.translate(qx, qy)
+    b.rotate(ang)
+    b.scale(stretch, 0.9)
+    b.rotate(-ang)
+    // The body: darkens the pit (normally drawn), denser the nearer it is.
+    b.globalCompositeOperation = 'source-over'
+    b.save()
+    b.rotate(p.rot)
+    b.globalAlpha = Math.min(1, bodyA * life * (1.15 - 0.25 * (p.z - 1)))
+    b.drawImage(body, -rad, -rad, rad * 2, rad * 2)
+    b.restore()
+    if (rim && rimA > 0.005) {
+      b.globalCompositeOperation = 'lighter'
+      b.rotate(Math.atan2(ly - oy - qy, lx - ox - qx))
+      const rimIn = Math.min(1, age / 0.15)
+      b.globalAlpha = Math.min(1, rimA * life * rimIn * rimIn * (3 - 2 * rimIn))
+      b.drawImage(rim, -rad, -rad, rad * 2, rad * 2)
+    }
+    b.restore()
+  }
+  /**
+   * What's left of the explosion: a few of its puffs stay behind, faint, slowly circling down in
+   * the throat for as long as the abyss is open (no new ones are made: it's the same smoke, just
+   * not all gone). `smokeVis` eases with the abyss, so when it shuts (or the burst layer stops
+   * being drawn) they fade out rather than vanish.
+   */
+  const LINGER = { count: 9, at: [0.35, 0.8], body: 0.26, rim: 0.12, born: [0.35, 0.7] }
+  /** dying: when a newer burst took over (it fades out over 0.6s from then). */
+  let ambient: { p: Puff; born: number; dying?: number }[] = []
+  let smokeVis = 0
+  /** The abyss's box when it was last drawn (where its smoke fades out). */
+  let lastPitBox: [number, number, number, number] | null = null
+  /** Leaves this burst's lingering smoke (called from startBurst; born a little after the blast). */
+  function leaveSmoke(x: number, y: number, R: number): void {
+    const T = performance.now() / 1000
+    // The last burst's smoke makes way, fading out (not cut).
+    const old: typeof ambient = ambient.filter((e) => e.dying === undefined || T - e.dying < 0.6).map((e) => ({ ...e, dying: e.dying ?? T }))
+    ambient = old.concat(Array.from({ length: reduced ? 0 : LINGER.count }, () => {
+      const a = rand() * Math.PI * 2
+      const d = span(LINGER.at) * R
+      return {
+        born: T + span(LINGER.born),
+        p: {
+          x: x + Math.cos(a) * d,
+          y: y + Math.sin(a) * d * waveAsp,
+          vx: -Math.sin(a) * 30,
+          vy: Math.cos(a) * 30,
+          z: 1.1 + rand() * 0.4,
+          r: R * (0.28 + 0.2 * rand()),
+          t0: 0,
+          life: 600,
+          rot: rand() * Math.PI * 2,
+          seed: rand() * 100,
+          img: Math.floor(rand() * 4)
+        }
+      }
+    }))
+  }
+  let ambientLast = 0
+  function drawAmbientSmoke(b: CanvasRenderingContext2D, now: number, ox: number, oy: number, open: boolean): void {
+    const dt = Math.min(0.05, ambientLast ? (now - ambientLast) / 1000 : 0.016)
+    ambientLast = now
+    // Eases toward showing while the abyss is open, and away when it isn't (no snap either way).
+    smokeVis += ((open ? Math.min(1, pit) : 0) - smokeVis) * (1 - Math.exp(-dt / 0.45))
+    if (smokeVis < 0.01) {
+      if (!open) ambient = []
+      return
+    }
+    if (reduced || pitSmoke.length < 2 || !ambient.length) return
+    const f = puffField(now)
+    const T = now / 1000
+    ambient = ambient.filter((e) => e.dying === undefined || T - e.dying < 0.6)
+    for (const e of ambient) {
+      const age = T - e.born
+      if (age <= 0) continue
+      const k = smokeVis * (e.dying === undefined ? 1 : 1 - (T - e.dying) / 0.6)
+      drawPuff(b, e.p, age, dt, f, ox, oy, f.sx, f.sy, LINGER.rim * k, LINGER.body * k, true)
+    }
+    b.globalAlpha = 1
+    b.globalCompositeOperation = 'source-over'
+  }
+  /**
+   * The burst's light, on its own canvas whose top-left is (ox, oy) on screen: a tiny white-hot
+   * core, the pit lit around it, the air rippling as the shockwave passes (the pit itself
+   * refracted, no drawn ring), and the fireball cooling into smoke that the current takes.
+   */
   function drawBurst(b: CanvasRenderingContext2D, now: number, ox: number, oy: number): void {
     if (!burstAlive(now)) return
     // Pieces are kept in screen coordinates; each canvas draws them offset by its own top-left.
@@ -1410,77 +1770,91 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     const x = fxBurst.x - ox
     const y = fxBurst.y - oy
     const R = Math.max(fxBurst.r, BURST.minR)
+    const [tr, tg, tb] = burstTint
     b.globalCompositeOperation = 'lighter'
-    // The flash: lights up the pit around it, gone in ~0.26s.
-    const fk = Math.min(1, T / 0.26)
-    if (fk < 1) {
-      const fr = R * BURST.flash * (0.6 + 0.4 * fk)
-      const g = b.createRadialGradient(x, y, 0, x, y, fr)
-      const a = Math.pow(1 - fk, 2)
-      g.addColorStop(0, lit(0.9 * a))
-      g.addColorStop(0.25, col(0.45 * a))
+    // The shockwave: a pressure front passing through the pit's mist, which catches the light as
+    // it's compressed. Drawn with the pit's own ring of lit smoke (noisy, broken, never a clean
+    // circle), two copies turned against each other, fast then slowing, squashed and tilted per
+    // burst, thinning as it spreads.
+    const rk = (T - 0.01) / 0.45
+    if (rk > 0 && rk < 1 && !reduced && pitSmoke.length >= 2) {
+      const rr = R * 0.6 + R * BURST.ring * (1 - Math.pow(1 - rk, 3))
+      const a = 0.35 * Math.pow(1 - rk, 1.5)
+      b.save()
+      b.translate(x, y)
+      b.rotate(waveTilt)
+      b.scale(1, waveAsp)
+      for (const [turn, sc, al] of [[0, 1, 1], [2.1, 0.93, 0.6]] as const) {
+        b.save()
+        b.rotate(turn + rk * 0.5)
+        b.globalAlpha = Math.min(1, a * al)
+        const e = rr * sc * 1.25
+        b.drawImage(pitSmoke[1], -e, -e, e * 2, e * 2)
+        b.restore()
+      }
+      b.restore()
+      b.globalAlpha = 1
+    }
+    // The green flash, as light inside the pit: it rises fast, flickers with the heat, then dies
+    // away over most of a second, lighting the pit's own mist (its structure shows) over a soft
+    // glow. Masked to the pit afterwards (drawBurstLayer), so it never sits on the board.
+    const fl = T < 0.14 ? Math.pow(T / 0.14, 1.5) : Math.exp(-(T - 0.14) / 0.32) * (T < 0.3 ? 0.85 + 0.15 * Math.sin(T * 70) : 1)
+    burstFlash = fl
+    if (fl > 0.01) {
+      const lr = R * BURST.light
+      const g = b.createRadialGradient(x, y, 0, x, y, lr)
+      g.addColorStop(0, col(0.32 * fl))
+      g.addColorStop(0.2, col(0.22 * fl))
+      g.addColorStop(0.45, col(0.14 * fl))
+      g.addColorStop(0.7, col(0.05 * fl))
       g.addColorStop(1, col(0))
       b.fillStyle = g
-      b.fillRect(x - fr, y - fr, fr * 2, fr * 2)
-    }
-    // The pop: a hard core and a cross glint, ~60ms.
-    if (T < 0.07) {
-      const a = 1 - T / 0.07
-      const g = b.createRadialGradient(x, y, 0, x, y, R * 0.6)
-      g.addColorStop(0, `rgba(235,255,240,${a.toFixed(3)})`)
-      g.addColorStop(1, lit(0))
-      b.fillStyle = g
-      b.fillRect(x - R * 0.6, y - R * 0.6, R * 1.2, R * 1.2)
-      b.strokeStyle = lit(0.85 * a)
-      b.lineWidth = 1.2
-      b.beginPath()
-      b.moveTo(x - R * 3, y)
-      b.lineTo(x + R * 3, y)
-      b.moveTo(x, y - R * 1.4)
-      b.lineTo(x, y + R * 1.4)
-      b.stroke()
-    }
-    // The shockwave: one ring, its edge fringed red and cyan like the glitches.
-    const rk = (T - 0.02) / 0.4
-    if (rk > 0 && rk < 1 && !reduced) {
-      const rr = R * 0.5 + R * BURST.ring * (1 - Math.pow(1 - rk, 3))
-      const a = 0.7 * Math.pow(1 - rk, 1.6)
-      // A main strand (with the red / cyan fringe) and two faint ones either side, so it reads as
-      // a smeared ripple. Each is lumpy (its radius wanders on noise and warps as it grows), squashed
-      // and tilted per burst, and broken into arcs where its brightness noise drops away.
-      const N = 56
-      const strands = [[1, 0, 1], [0.95, 17, 0.35], [1.06, 31, 0.3]] as const
-      for (const [scale, seed, w] of strands) {
-        for (const [dx, tint, k] of seed === 0
-          ? ([[-1.2, 'r', 0.3], [1.2, 'c', 0.3], [0, 'g', 1]] as const)
-          : ([[0, 'g', 1]] as const)) {
-          let prev: [number, number] | null = null
-          for (let i = 0; i <= N; i++) {
-            const ang = (i / N) * Math.PI * 2
-            const ca = Math.cos(ang)
-            const sa = Math.sin(ang)
-            const lump = 1 + 0.16 * noise2(ca * 1.7 + waveSeed + seed, sa * 1.7 + T * 3)
-            const r0 = rr * scale * lump
-            const ex = ca * r0
-            const ey = sa * r0 * waveAsp
-            const pt: [number, number] = [x + dx + ex * Math.cos(waveTilt) - ey * Math.sin(waveTilt), y + ex * Math.sin(waveTilt) + ey * Math.cos(waveTilt)]
-            if (prev) {
-              const n = noise2(ca * 2.3 + waveSeed * 2 + seed, sa * 2.3 - T * 2)
-              const seg = Math.max(0, Math.min(1, 0.2 + 1.4 * n)) * a * w * k
-              if (seg > 0.01) {
-                b.strokeStyle = tint === 'r' ? `rgba(255,60,110,${seg.toFixed(3)})` : tint === 'c' ? `rgba(60,220,255,${seg.toFixed(3)})` : col(seg)
-                b.lineWidth = (0.4 + 2 * (1 - rk)) * (0.5 + 0.8 * Math.max(0, n + 0.3)) * (seed === 0 ? 1 : 0.6) * (tint === 'g' ? 1 : 0.6)
-                b.beginPath()
-                b.moveTo(prev[0], prev[1])
-                b.lineTo(pt[0], pt[1])
-                b.stroke()
-              }
-            }
-            prev = pt
-          }
+      b.fillRect(x - lr, y - lr, lr * 2, lr * 2)
+      if (pitSmoke.length >= 2) {
+        for (const [sc, turn, al] of [[2.6, 0, 0.45], [3.6, 2.2, 0.35], [4.6, 4.1, 0.25]] as const) {
+          b.save()
+          b.translate(x, y)
+          b.rotate(turn + T * 0.25 * (sc > 3 ? -1 : 1))
+          b.globalAlpha = Math.min(1, al * fl)
+          const e = R * sc
+          b.drawImage(pitSmoke[1], -e, -e, e * 2, e * 2)
+          b.restore()
         }
+        b.globalAlpha = 1
       }
     }
+    // The smoke: thrown out by the blast, then the pit's current takes it like the rain
+    // (drawFreeDrop): pulled in and round, faster near the middle, churned, sinking in depth and
+    // drawn in perspective toward the sink, so it streams down the throat; stretched along its
+    // flow. Lit and tinted while it's hot, dark smoke after.
+    const dt = Math.min(0.05, burstLast ? (now - burstLast) / 1000 : 0.016)
+    burstLast = now
+    if (pitSmoke.length >= 2 && puffs.length) {
+      const f = puffField(now)
+      const end = Math.max(0, Math.min(1, (BURST.ms / 1000 - T) / 0.4))
+      for (const p of puffs) {
+        const age = T - p.t0
+        if (age <= 0 || age >= p.life || p.z > PHYS.zMax) continue
+        // Hot for its first moments, then it cools to smoke: its rim (lit from the blast, turned
+        // to face it) is bright while hot and the flash is up, a faint glow after.
+        const hot = Math.max(0, 1 - age / 0.35)
+        drawPuff(b, p, age, dt, f, ox, oy, x + ox, y + oy, (0.06 + 0.28 * Math.max(hot, fl)) * end, (0.35 + 0.45 * (1 - hot)) * end)
+      }
+      b.globalAlpha = 1
+      b.globalCompositeOperation = 'lighter'
+    }
+    // The core: white-hot and tiny, there for a few frames.
+    if (T < 0.06) {
+      const a = T < 0.012 ? 1 : Math.pow(1 - (T - 0.012) / 0.048, 2)
+      const g = b.createRadialGradient(x, y, 0, x, y, R * 0.7)
+      g.addColorStop(0, `rgba(255,255,250,${a.toFixed(3)})`)
+      g.addColorStop(0.12, `rgba(255,255,240,${(0.85 * a).toFixed(3)})`)
+      g.addColorStop(0.3, `rgba(${Math.min(255, tr + 120)},${Math.min(255, tg + 120)},${Math.min(255, tb + 120)},${(0.3 * a).toFixed(3)})`)
+      g.addColorStop(1, 'rgba(0,0,0,0)')
+      b.fillStyle = g
+      b.fillRect(x - R * 0.7, y - R * 0.7, R * 1.4, R * 1.4)
+    }
+    b.globalAlpha = 1
     b.globalCompositeOperation = 'source-over'
   }
   /**
@@ -1517,17 +1891,32 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     b.setTransform(q, 0, 0, q, -ox * q, -oy * q)
     b.globalCompositeOperation = 'lighter'
     b.lineWidth = 1
-    for (const p of burstSparks) {
+    // Embers: motion-blurred streaks that cool (white-hot, the tint, then dull) and shrink as they
+    // sink; some trail a little smoke.
+    for (let i = 0; i < burstSparks.length; i++) {
+      const p = burstSparks[i]
       if (T > p.life) continue
       step(p, 3.2, 700)
-      const m = fogOf(depth(p.life))
-      const a = (1 - T / p.life) * (1 - 0.8 * m) * (rand() < 0.1 ? 0.3 : 1)
-      b.strokeStyle = lit(0.85 * a)
+      const z = depth(p.life)
+      const m = fogOf(z)
+      const u = T / p.life
+      const a = (1 - u) * (1 - 0.8 * m)
+      const heat = Math.max(0, 1 - u * 1.8)
+      const cr = Math.round(tr + (255 - tr) * heat)
+      const cg = Math.round(tg + (255 - tg) * heat)
+      const cb = Math.round(tb + (240 - tb) * heat)
+      b.lineWidth = Math.max(0.5, 1.8 / z)
+      b.strokeStyle = `rgba(${cr},${cg},${cb},${(0.9 * a).toFixed(3)})`
       b.beginPath()
       b.moveTo(p.x, p.y)
-      b.lineTo(p.x - p.vx * 0.025, p.y - p.vy * 0.025)
+      b.lineTo(p.x - p.vx * 0.03, p.y - p.vy * 0.03)
       b.stroke()
+      if (i % 3 === 0) {
+        b.fillStyle = `rgba(${tr >> 1},${tg >> 1},${tb >> 1},${(0.18 * a).toFixed(3)})`
+        for (let s = 1; s <= 3; s++) b.fillRect(p.x - p.vx * 0.03 * (1 + s * 0.8) - 1, p.y - p.vy * 0.03 * (1 + s * 0.8) - 1, 2, 2)
+      }
     }
+    b.lineWidth = 1
     b.globalCompositeOperation = 'source-over'
     const glassRgb: [number, number, number] = [Math.round(tr * 0.18 + 2), Math.round(tg * 0.18 + 6), Math.round(tb * 0.18 + 4)]
     const edgeRgb: [number, number, number] = [Math.min(255, tr + 60), Math.min(255, tg + 60), Math.min(255, tb + 60)]
@@ -1553,7 +1942,8 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       b.fillStyle = `rgb(${mixRgb(glassRgb, m)})`
       b.fill()
       // The lit edge flashes as the face turns to the light, dimmer the deeper it is.
-      b.globalAlpha *= (0.45 + 0.55 * Math.abs(Math.sin(p.tumble))) * (1 - 0.7 * m)
+      // ...and catches the flash while it's up.
+      b.globalAlpha = Math.min(1, b.globalAlpha * (0.45 + 0.55 * Math.abs(Math.sin(p.tumble))) * (1 - 0.7 * m) * (1 + 1.5 * burstFlash))
       b.strokeStyle = `rgb(${mixRgb(edgeRgb, m)})`
       b.lineWidth = 1 / sc
       b.stroke()
@@ -1591,19 +1981,26 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     if (!bc) return
     const sip = pit > 0.01 && pitBox && siphonArgs ? siphonArgs : null
     siphonArgs = null
-    if (!burstAlive(now) && !sip) {
+    if (sip) lastPitBox = [...pitBox!]
+    // The lingering smoke keeps the layer up while it fades out after the abyss stops drawing.
+    const fading = !sip && smokeVis > 0.01 && ambient.length > 0 && !!lastPitBox
+    if (!burstAlive(now) && !sip && !fading) {
       if (burstShown) {
         bc.style.display = 'none'
         burstShown = false
       }
+      smokeVis = 0
+      ambient = []
       return
     }
-    // The pit's box while it's open; else the stage's, with a margin so the ring isn't cut.
+    // The pit's box while it's open (or was, while its smoke fades); else the stage's, with a
+    // margin so the ring isn't cut.
     const m = 120
-    const x0 = sip ? pitBox![0] : fxPit.x0 - m
-    const y0 = sip ? pitBox![1] : fxPit.y0 - m
-    const sw = sip ? pitBox![2] : fxPit.x1 - fxPit.x0 + m * 2
-    const sh = sip ? pitBox![3] : fxPit.y1 - fxPit.y0 + m * 2
+    const box = sip ? pitBox! : fading ? lastPitBox! : null
+    const x0 = box ? box[0] : fxPit.x0 - m
+    const y0 = box ? box[1] : fxPit.y0 - m
+    const sw = box ? box[2] : fxPit.x1 - fxPit.x0 + m * 2
+    const sh = box ? box[3] : fxPit.y1 - fxPit.y0 + m * 2
     const q = pitDpr()
     const bw = Math.ceil(sw * q)
     const bh = Math.ceil(sh * q)
@@ -1626,16 +2023,20 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       b.lineCap = 'round'
       b.lineJoin = 'round'
       drawSiphon(b, q, sip.sw, sip.sh, sip.ix, sip.iy, sip.dt, sip.t)
-      // Feathered into the board at the pit's edge, like the pit itself.
-      if (pitMask) {
-        b.setTransform(1, 0, 0, 1, 0, 0)
-        b.globalCompositeOperation = 'destination-in'
-        b.drawImage(pitMask, 0, 0, bw, bh)
-        b.globalCompositeOperation = 'source-over'
-        b.setTransform(q, 0, 0, q, 0, 0)
-      }
     }
+    // What's left of the last explosion, circling in the abyss (under any new burst); fading
+    // out, not cut, once the abyss isn't drawn.
+    b.setTransform(q, 0, 0, q, 0, 0)
+    drawAmbientSmoke(b, now, x0, y0, !!sip)
     drawBurst(b, now, x0, y0)
+    // Feathered into the board at the pit's edge, like the pit itself: the currents, and the
+    // burst's light and smoke, which are in the pit, not on top of everything.
+    if (sip && pitMask) {
+      b.setTransform(1, 0, 0, 1, 0, 0)
+      b.globalCompositeOperation = 'destination-in'
+      b.drawImage(pitMask, 0, 0, bw, bh)
+      b.globalCompositeOperation = 'source-over'
+    }
   }
 
   /** The pit canvas's top-left on screen (the stage's box plus the tunnel's margin). */
@@ -2015,7 +2416,8 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   }
 
   /** Falling columns of code. Heads are bright, tails fade; characters keep mutating. */
-  const rainTarget = () => Math.round((W / 15) * (0.2 + 0.6 * intensity))
+  // 1.25x so the extra far rain doesn't thin out the mid and near planes.
+  const rainTarget = () => Math.round((W / 15) * 1.25 * (0.2 + 0.6 * intensity))
   function newDrop(top: boolean) {
     const roll = rand()
     const z = roll < RAIN_PLANES[0].share ? 0 : roll < RAIN_PLANES[0].share + RAIN_PLANES[1].share ? 1 : 2
@@ -2088,7 +2490,8 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
    * glyph falling into the pit is stamped from it, since text drawn at an ever-changing size and angle each
    * frame is slow enough to drop frames.
    */
-  let flushAtlas: { c: HTMLCanvasElement; cell: number; dpr: number }[] = []
+  /** Per plane, the rain's three colours (head, the hot glyphs behind it, the green trail), as falling rain draws them. */
+  let flushAtlas: { head: HTMLCanvasElement; c: HTMLCanvasElement; trail: HTMLCanvasElement; cell: number; dpr: number }[] = []
   const GLYPH_INDEX = new Map([...GLYPHS].map((ch, i) => [ch, i]))
   const ATLAS_COLS = 16
   function buildFlushAtlas(): void {
@@ -2107,7 +2510,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
         glyphs.forEach((ch, i) => g.fillText(ch, (i % ATLAS_COLS) * cell + cell / 2, Math.floor(i / ATLAS_COLS) * cell + cell / 2))
         return { c, g }
       }
-      return { c: sheet(hot(1)).c, cell, dpr }
+      return { head: sheet('rgb(235,255,240)').c, c: sheet(hot(1)).c, trail: sheet(col(1)).c, cell, dpr }
     })
   }
 
@@ -2145,8 +2548,8 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     /** Gone this deep; and how fast it fades with depth. */
     zMax: 14,
     fadeZ: 0.55,
-    /** At most this many drops let go at once. */
-    cap: 40
+    /** At most this many drops let go at once, per plane. */
+    cap: 80
   }
   type RainField = { sx: number; sy: number; R0: number; Rf: number }
   /** The pit's sink on screen (CSS px), kept after it shuts so free rain still has a vanishing point. */
@@ -2232,15 +2635,19 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       const co = Math.cos(rot) * sc
       const sn = Math.sin(rot) * sc
       ctx.setTransform(co, sn, -sn, co, fx * dpr, fy * dpr)
-      if (k === 0 && rainHalo) {
+      // Its colours as it fell (white head, hot pair, green trail); the head greens as it goes deep,
+      // so nothing white sinks far.
+      const tier = k === 0 ? (z > 2.2 ? 2 : z > 1.5 ? 1 : 0) : k < 3 ? (z > 1.8 ? 2 : 1) : 2
+      const sheetC = tier === 0 ? atlas.head : tier === 1 ? atlas.c : atlas.trail
+      if (tier === 0 && rainHalo) {
         ctx.globalCompositeOperation = 'lighter'
-        ctx.globalAlpha = 0.3 * g * al
+        ctx.globalAlpha = 0.15 * g * al
         const hs = pl.size * 2.2 * dpr
         ctx.drawImage(rainHalo, -hs / 2 + pl.size * 0.3 * dpr, -hs / 2, hs, hs)
         ctx.globalCompositeOperation = 'source-over'
       }
       ctx.globalAlpha = al
-      ctx.drawImage(atlas.c, (gi % ATLAS_COLS) * cl, Math.floor(gi / ATLAS_COLS) * cl, cl, cl, -cl / 2 + pl.size * 0.3 * dpr, -cl / 2, cl, cl)
+      ctx.drawImage(sheetC, (gi % ATLAS_COLS) * cl, Math.floor(gi / ATLAS_COLS) * cl, cl, cl, -cl / 2 + pl.size * 0.3 * dpr, -cl / 2, cl, cl)
     }
     ctx.globalAlpha = 1
     depth(pl.depth)
@@ -2271,8 +2678,8 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     if (plane === 0) {
       while (rain.length < rainTarget()) rain.push(newDrop(rain.length > 0))
       if (rain.length > rainTarget()) rain.length = rainTarget()
-      freed = 0
-      for (const d of rain) if (d.free) freed++
+      freed.fill(0)
+      for (const d of rain) if (d.free) freed[d.z]++
     }
     ctx.textBaseline = 'middle'
     if (!rainHalo) rainGlow()
@@ -2295,6 +2702,8 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
         sinkScreen[1] = by + bh / 2
         field = { sx: sinkScreen[0] + OVERSCAN + px * pl.depth, sy: sinkScreen[1] + OVERSCAN + py * pl.depth, R0, Rf: PHYS.field * R0 }
       }
+      // How open the pit's mouth is (it only veils rain while it's actually showing).
+      const pitMouth = pitBox && pit > 0.05 ? Math.min(1, pit) : 0
       ctx.font = `600 ${pl.size}px "JetBrains Mono", monospace`
       // The glyph sheets are at one resolution; if the screen's changed, rebuild them (not mid-switch).
       if (atlas && atlas.dpr !== dpr && !document.documentElement.classList.contains('is-hinging')) buildFlushAtlas()
@@ -2307,18 +2716,29 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
         }
         d.y += d.v * dt
         // Near the open pit (its nearest glyph within reach), it's let go to fall into it.
-        if (field && freed < PHYS.cap) {
-          // Only rain on its way in, so a column is always drawn in head first.
-          if (d.y < field.sy && Math.hypot(d.x - field.sx, d.y - field.sy) < field.Rf) {
+        if (field && freed[z] < PHYS.cap) {
+          // Only rain on its way in (or only just past the sink, still pulled straight in), so a
+          // column is always drawn in head first.
+          if (d.y < field.sy + 0.25 * field.R0 && Math.hypot(d.x - field.sx, d.y - field.sy) < field.Rf) {
             freeDrop(d, pl.step)
-            freed++
+            freed[z]++
             if (!drawFreeDrop(d, pl, dt, t, field)) rain[i] = newDrop(true)
             continue
           }
         }
+        // Not caught (the cap's full, or it was already past the sink when the pit opened): it
+        // dissolves as it crosses the open mouth instead of raining plainly over the abyss.
+        const mouth = pitMouth && field ? field : null
+        const veil = (gx: number, gy: number) => {
+          if (!mouth) return 1
+          const r = Math.hypot(gx - mouth.sx, gy - mouth.sy) / mouth.R0
+          const u = Math.min(1, Math.max(0, (r - 0.35) / 0.4))
+          return 1 - pitMouth * (1 - u * u * (3 - 2 * u))
+        }
+        const headVeil = veil(d.x, d.y)
         // Glow behind the trail and around its head, added light so it blooms over the board.
         const cx = d.x + pl.size * 0.3
-        const g = pl.glow ? 1 : 0.5
+        const g = (pl.glow ? 1 : 0.5) * headVeil
         ctx.globalCompositeOperation = 'lighter'
         ctx.globalAlpha = 0.13 * g * pl.alpha
         ctx.drawImage(rainStreak!, cx - pl.size, d.y - d.len * pl.step, pl.size * 2, d.len * pl.step + pl.step * 0.5)
@@ -2359,16 +2779,18 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
           const split = own ? d.cDx[k] : glitching ? d.gDx : 0
           // A glitching glyph holds its shape, so the split reads on a steady character.
           if (!split && rand() < dt * (k === 0 ? 18 : k < 3 ? 10 : 4.5)) d.chars[k] = GLYPHS[Math.floor(rand() * GLYPHS.length)]
-          const a = Math.pow(1 - k / d.len, 1.4) * pl.alpha
+          const vl = veil(d.x, y)
+          if (vl < 0.02) continue
+          const a = Math.pow(1 - k / d.len, 1.4) * pl.alpha * vl
           const x = own && d.cT[k] ? d.x + d.cT[k] : glitching && k >= d.gA && k <= d.gB ? d.x + d.gT : d.x
           const gx = x
           const gy = y
           // (Typeset, not stamped from the glyph sheet: measured, Chrome's cached text is faster.)
-          ctx.fillStyle = k === 0 ? `rgba(235,255,240,${pl.alpha})` : k < 3 ? hot(0.9 * pl.alpha) : col(a)
+          ctx.fillStyle = k === 0 ? `rgba(235,255,240,${pl.alpha * vl})` : k < 3 ? hot(0.9 * pl.alpha * vl) : col(a)
           ctx.fillText(d.chars[k], gx, gy)
           if (split) {
             // The split: red and cyan copies either side, added light so they fringe the glyph.
-            const ga = (k === 0 ? 1 : k < 3 ? 0.9 : a / pl.alpha) * 0.9 * pl.alpha * (z === 0 ? 0.75 : 1)
+            const ga = (k === 0 ? vl : k < 3 ? 0.9 * vl : a / pl.alpha) * 0.9 * pl.alpha * (z === 0 ? 0.75 : 1)
             ctx.globalCompositeOperation = 'lighter'
             ctx.fillStyle = `rgba(255,40,90,${ga.toFixed(3)})`
             ctx.fillText(d.chars[k], gx - split, gy)
@@ -2510,6 +2932,374 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   }
 
   /** Shockwave rings that pop out of the starburst hubs. */
+  /**
+   * The constellation: points scattered through depth (each at its own parallax depth, not on a
+   * layer) joined to their nearest neighbours, so as you look around the lines stretch and turn,
+   * which the flat layers can't do. Drawn in two passes: the back half under the board, the front
+   * half among the near layers (so the pit's hole cuts through it). Pulses run along the links.
+   */
+  /**
+   * While the pit is open the near points are dragged in like the boards (lighter: `grip`,
+   * `speed`, `sink` scale PHYS's). A link snaps when a caught end has stretched it more than
+   * `snap` × its length (+ `slack` px), or an end has sunk; each end keeps a strand that whips
+   * back to its point over `strand` s and fades. After the pit shuts, sunk points are rebuilt at
+   * home over `back` s and snapped links fade back in over `reform` s.
+   */
+  const STAR_PULL = { grip: 0.8, speed: 0.9, sink: 1, snap: 0.35, slack: 24, strand: 0.5, back: 0.8, reform: 0.6, strands: 24 }
+  type Star = {
+    x: number
+    y: number
+    k: number
+    hub: boolean
+    pull?: { dx: number; dy: number; vx: number; vy: number; z: number }
+    gone?: boolean
+    back?: number
+  }
+  let stars: Star[] = []
+  let links: [number, number][] = []
+  /** Per point, its links' other ends (for the pulses' hops). */
+  let linked: number[][] = []
+  /** Each point on screen this frame (after any pull), its home (unpulled), and its visibility. */
+  let sx = new Float32Array(0)
+  let sy = new Float32Array(0)
+  let hxs = new Float32Array(0)
+  let hys = new Float32Array(0)
+  let sa = new Float32Array(0)
+  let sz = new Float32Array(0)
+  /** Per link: snapped (until the pit shuts), and how far it's faded back in (1 = whole). */
+  let broken = new Uint8Array(0)
+  let reform = new Float32Array(0)
+  /** Snapped ends: a strand from point `s` to a tip (offset from it) that springs back. */
+  let strands: { s: number; ox: number; oy: number; vx: number; vy: number; age: number }[] = []
+  let sparks3d: { a: number; b: number; u: number; v: number }[] = []
+  function buildConstellation(): void {
+    const C = CONSTELLATION
+    const r = rng(0xc0de ^ (VW * 7 + VH))
+    const n = Math.round(C.points * Math.min(1, (VW * VH) / (1600 * 1000)) ** 0.5)
+    // Most of the screen is covered by solid panels (the big terminal, the bottom cards, the
+    // header, the session tiles), so points that would land under one (hidden) are mostly
+    // re-rolled out to the backdrop you can actually see.
+    builtFor = layoutKey()
+    const panels = [...document.querySelectorAll('.stage, .bb-card, .header, .sidebar .slot')]
+      .map((e) => e.getBoundingClientRect())
+      .filter((b) => b.width > 20 && b.height > 20)
+    const under = (x: number, y: number) => panels.some((b) => x > b.left && x < b.right && y > b.top && y < b.bottom)
+    stars = Array.from({ length: n }, () => {
+      // Evenly through depth, so near ones (the big parallax swings) are as common as far ones.
+      const k = C.depth[0] + (C.depth[1] - C.depth[0]) * r()
+      // Spread a little past the screen, more for the near ones (they swing further).
+      const m = 40 + k * 1.4
+      let x = 0
+      let y = 0
+      for (let tries = 0; tries < 16; tries++) {
+        x = -m + r() * (VW + 2 * m)
+        y = -m + r() * (VH + 2 * m)
+        if (!under(x, y) || r() > C.avoidStage) break
+      }
+      return { x, y, k, hub: false }
+    })
+    // Nearest neighbours in 3D (depth counted as distance too), short links only.
+    const maxL = C.maxLink * Math.max(VW, VH)
+    const seen = new Set<string>()
+    links = []
+    stars.forEach((p, i) => {
+      const near = stars
+        .map((q, j) => ({ j, d: Math.hypot(p.x - q.x, p.y - q.y, (p.k - q.k) * C.depthWeight) }))
+        .filter((e) => e.j !== i && e.d < maxL)
+        .sort((a, b) => a.d - b.d)
+        .slice(0, C.neighbours)
+      for (const { j } of near) {
+        const key = i < j ? `${i},${j}` : `${j},${i}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        links.push(i < j ? [i, j] : [j, i])
+      }
+    })
+    linked = stars.map(() => [])
+    for (const [a, b] of links) {
+      linked[a].push(b)
+      linked[b].push(a)
+    }
+    stars.forEach((p, i) => (p.hub = linked[i].length >= 3))
+    sx = new Float32Array(n)
+    sy = new Float32Array(n)
+    hxs = new Float32Array(n)
+    hys = new Float32Array(n)
+    sa = new Float32Array(n).fill(1)
+    sz = new Float32Array(n).fill(1)
+    broken = new Uint8Array(links.length)
+    reform = new Float32Array(links.length).fill(1)
+    strands = []
+    sparks3d = []
+  }
+  /** One point's pull this frame (the boards' model, pullPiece); `box` is the open pit's, or null. */
+  function pullStar(p: Star, hx: number, hy: number, box: [number, number, number, number] | null, dt: number): void {
+    if (box) {
+      if (p.gone) return
+      const R0 = 0.5 * Math.max(box[2], box[3]) * (1 - PIT_TUNNEL.margin)
+      const rx = hx + (p.pull?.dx ?? 0) - (box[0] + box[2] / 2)
+      const ry = hy + (p.pull?.dy ?? 0) - (box[1] + box[3] / 2)
+      const r = Math.hypot(rx, ry) || 1
+      const w = Math.pow(Math.max(0, 1 - r / (PHYS.field * R0)), PHYS.falloff)
+      if (w <= 0.001 && !p.pull) return
+      const ps = (p.pull ??= { dx: 0, dy: 0, vx: 0, vy: 0, z: 1 })
+      const uin = PHYS.inFloor + PHYS.inSpeed * STAR_PULL.speed * Math.pow(w, 0.7)
+      const ut = PHYS.swirl * uin
+      const k = 1 - Math.exp(-PHYS.grip * STAR_PULL.grip * w * dt)
+      ps.vx += ((-rx / r) * uin + (-ry / r) * ut - ps.vx) * k
+      ps.vy += ((-ry / r) * uin + (rx / r) * ut - ps.vy) * k
+      ps.dx += ps.vx * dt
+      ps.dy += ps.vy * dt
+      ps.z += ps.z * PHYS.sinkRate * STAR_PULL.sink * Math.pow(w, 1.3) * dt
+      if (ps.z > 8 || Math.exp(-PHYS.fadeZ * (ps.z - 1)) < 0.03) {
+        p.pull = undefined
+        p.gone = true
+      } else if (w <= 0.001 && ps.z < 1.001 && Math.hypot(ps.dx, ps.dy) < 0.5) p.pull = undefined
+      return
+    }
+    // Shut: sunk ones are rebuilt at home; ones it only tugged at settle back.
+    if (p.gone) {
+      p.back = Math.min(1, (p.back ?? 0) + dt / STAR_PULL.back)
+      if (p.back >= 1) p.gone = p.back = undefined
+      return
+    }
+    const ps = p.pull
+    if (!ps) return
+    if (ps.z > 1.3) {
+      p.pull = undefined
+      p.gone = true
+      return
+    }
+    const e = Math.exp(-3 * dt)
+    ps.dx *= e
+    ps.dy *= e
+    ps.z = 1 + (ps.z - 1) * e
+    ps.vx = ps.vy = 0
+    if (Math.hypot(ps.dx, ps.dy) < 0.5 && ps.z < 1.002) p.pull = undefined
+  }
+  /** Once a frame (in the back pass): every point placed, the pull stepped, links snapped or re-formed, strands sprung. */
+  function stepConstellation(dt: number): void {
+    const box = !reduced && pit > 0.05 && pitBox ? pitBox : null
+    const scx = box ? box[0] + box[2] / 2 : 0
+    const scy = box ? box[1] + box[3] / 2 : 0
+    for (let i = 0; i < stars.length; i++) {
+      const p = stars[i]
+      const hx = p.x - px * p.k
+      const hy = p.y - py * p.k
+      hxs[i] = hx
+      hys[i] = hy
+      // Only the front half: the back half is under the pit, which covers it.
+      if (p.k >= DEPTH.near && (box || p.pull || p.gone)) pullStar(p, hx, hy, box, dt)
+      const ps = p.pull
+      let x = hx + (ps?.dx ?? 0)
+      let y = hy + (ps?.dy ?? 0)
+      const z = ps?.z ?? 1
+      if (ps && box) {
+        x = scx + (x - scx) / z
+        y = scy + (y - scy) / z
+      }
+      sx[i] = x
+      sy[i] = y
+      sz[i] = z
+      sa[i] = p.gone ? (p.back ?? 0) : Math.exp(-PHYS.fadeZ * (z - 1))
+    }
+    for (let l = 0; l < links.length; l++) {
+      const [a, b] = links[l]
+      const A = stars[a]
+      const B = stars[b]
+      if (!broken[l]) {
+        if (!A.pull && !B.pull && !A.gone && !B.gone) {
+          if (reform[l] < 1) reform[l] = Math.min(1, reform[l] + dt / STAR_PULL.reform)
+          continue
+        }
+        if (!box) continue
+        const rest = Math.hypot(hxs[a] - hxs[b], hys[a] - hys[b])
+        const now = Math.hypot(sx[a] - sx[b], sy[a] - sy[b])
+        if (!A.gone && !B.gone && now - rest < STAR_PULL.snap * rest + STAR_PULL.slack) continue
+        // Snapped: each end that's still there keeps a strand, its tip at the break, kicked outward.
+        broken[l] = 1
+        reform[l] = 0
+        const mx = sx[a] + (sx[b] - sx[a]) * (0.35 + rand() * 0.3)
+        const my = sy[a] + (sy[b] - sy[a]) * (0.35 + rand() * 0.3)
+        for (const s of [a, b]) {
+          if (stars[s].gone || sa[s] < 0.05 || strands.length >= STAR_PULL.strands) continue
+          const ox = mx - sx[s]
+          const oy = my - sy[s]
+          const d = Math.hypot(ox, oy) || 1
+          const kick = 60 + rand() * 90
+          strands.push({ s, ox, oy, vx: (ox / d) * kick + (-oy / d) * (rand() - 0.5) * 140, vy: (oy / d) * kick + (ox / d) * (rand() - 0.5) * 140, age: 0 })
+        }
+      } else if (!box && !A.pull && !B.pull && !A.gone && !B.gone) broken[l] = 0
+    }
+    // Strands: an underdamped spring back to the point (so it whips), fading as it goes.
+    for (const st of strands) {
+      st.age += dt
+      st.vx += (-70 * st.ox - 7 * st.vx) * dt
+      st.vy += (-70 * st.oy - 7 * st.vy) * dt
+      st.ox += st.vx * dt
+      st.oy += st.vy * dt
+    }
+    strands = strands.filter((st) => st.age < STAR_PULL.strand && !stars[st.s].gone)
+    // Pulses don't run on snapped links or into sunk points.
+    sparks3d = sparks3d.filter((sp) => sa[sp.a] > 0.3 && sa[sp.b] > 0.3 && !brokenBetween(sp.a, sp.b))
+  }
+  function brokenBetween(a: number, b: number): boolean {
+    const lo = Math.min(a, b)
+    const hi = Math.max(a, b)
+    for (let l = 0; l < links.length; l++) if (links[l][0] === lo && links[l][1] === hi) return broken[l] === 1 || reform[l] < 1
+    return false
+  }
+  /** The big terminal's box (rounded) and the tile count the points were laid out around; laid out again if either changes. */
+  let builtFor = ''
+  function layoutKey(): string {
+    const st = stageRect()
+    const tiles = document.querySelectorAll('.sidebar .slot').length
+    return st ? `${Math.round(st.left / 40)},${Math.round(st.top / 40)},${Math.round(st.width / 40)},${Math.round(st.height / 40)},${tiles}` : ''
+  }
+  /** A point's glow (white, tinted by the draw): soft falloff to a bright centre. */
+  let starSprite: HTMLCanvasElement | null = null
+  function glowSprite(): HTMLCanvasElement {
+    if (starSprite) return starSprite
+    const c = document.createElement('canvas')
+    c.width = c.height = 32
+    const g = c.getContext('2d')!
+    const gr = g.createRadialGradient(16, 16, 0, 16, 16, 16)
+    gr.addColorStop(0, `rgba(${Math.min(255, ar + 150)},${Math.min(255, ag + 60)},${Math.min(255, ab + 140)},1)`)
+    gr.addColorStop(0.18, `rgba(${Math.min(255, ar + 80)},${Math.min(255, ag + 30)},${Math.min(255, ab + 80)},0.7)`)
+    gr.addColorStop(0.45, `rgba(${ar},${ag},${ab},0.18)`)
+    gr.addColorStop(1, `rgba(${ar},${ag},${ab},0)`)
+    g.fillStyle = gr
+    g.fillRect(0, 0, 32, 32)
+    return (starSprite = c)
+  }
+  let checkedAt = 0
+  function drawConstellation(dt: number, front: boolean): void {
+    // The terminal appears after the first layout, and moves when the sidebar collapses: once a
+    // second, from the cached rect (not during a switch, when it's flying).
+    const now = performance.now()
+    if (!front && now - checkedAt > 1000 && !document.documentElement.classList.contains('is-hinging')) {
+      checkedAt = now
+      if (layoutKey() !== builtFor) buildConstellation()
+    }
+    if (!stars.length) return
+    const C = CONSTELLATION
+    // Placed (and the pull stepped) once a frame in the back pass; all of it is drawn in the front
+    // pass (each point still at its own parallax depth), since under the board it was hidden.
+    if (!front) {
+      stepConstellation(dt)
+      return
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    const lift = 1 + 0.8 * excite
+    const depthF = (k: number) => (k - C.depth[0]) / (C.depth[1] - C.depth[0])
+    const lineAt = (f: number) => (C.lineA[0] + (C.lineA[1] - C.lineA[0]) * f) * lift
+    const widthAt = (f: number) => C.lineW[0] + (C.lineW[1] - C.lineW[0]) * f
+    // Links, bucketed by depth so each bucket is one stroke; a link goes with its nearer end.
+    // Ones being pulled, or fading back in, are drawn on their own (only a few at a time).
+    const BUCKETS = 3
+    const loose: number[] = []
+    for (let bk = 0; bk < BUCKETS; bk++) {
+      ctx.beginPath()
+      let any = false
+      for (let l = 0; l < links.length; l++) {
+        const [a, b] = links[l]
+        if (broken[l]) continue
+        if (reform[l] < 1 || sa[a] < 1 || sa[b] < 1 || sz[a] !== 1 || sz[b] !== 1) {
+          if (bk === 0) loose.push(l)
+          continue
+        }
+        const f = depthF((stars[a].k + stars[b].k) / 2)
+        if (Math.min(BUCKETS - 1, Math.floor(f * BUCKETS)) !== bk) continue
+        ctx.moveTo(sx[a], sy[a])
+        ctx.lineTo(sx[b], sy[b])
+        any = true
+      }
+      if (!any) continue
+      const f = (bk + 0.5) / BUCKETS
+      // Paler than the board's traces (so they don't read as more board), shimmering gently: a
+      // soft wide glow under a crisp core, so they stand off the busy board.
+      const la = lineAt(f) * (0.85 + 0.15 * Math.sin(now / 700 + bk * 2.1))
+      ctx.lineWidth = widthAt(f) * 3
+      ctx.strokeStyle = col(Math.min(1, la * 0.25))
+      ctx.stroke()
+      ctx.lineWidth = widthAt(f)
+      ctx.strokeStyle = hot(Math.min(1, la))
+      ctx.stroke()
+    }
+    for (const l of loose) {
+      const [a, b] = links[l]
+      const al = Math.min(sa[a], sa[b]) * reform[l]
+      if (al < 0.02) continue
+      const f = depthF((stars[a].k + stars[b].k) / 2)
+      ctx.lineWidth = widthAt(f) / Math.max(sz[a], sz[b])
+      ctx.strokeStyle = hot(Math.min(1, lineAt(f) * al))
+      ctx.beginPath()
+      ctx.moveTo(sx[a], sy[a])
+      ctx.lineTo(sx[b], sy[b])
+      ctx.stroke()
+    }
+    // Snapped ends: a strand whipping back to its point, flickering out, with a bright tip.
+    if (front && strands.length) {
+      for (const st of strands) {
+        const life = 1 - st.age / STAR_PULL.strand
+        const al = sa[st.s] * life * (0.6 + 0.4 * rand())
+        const f = depthF(stars[st.s].k)
+        const x0 = sx[st.s]
+        const y0 = sy[st.s]
+        const x1 = x0 + st.ox / sz[st.s]
+        const y1 = y0 + st.oy / sz[st.s]
+        ctx.lineWidth = widthAt(f) / sz[st.s]
+        ctx.strokeStyle = hot(Math.min(1, lineAt(f) * 1.8 * al))
+        ctx.beginPath()
+        ctx.moveTo(x0, y0)
+        ctx.lineTo(x1, y1)
+        ctx.stroke()
+        ctx.fillStyle = hot(Math.min(1, 0.9 * al))
+        ctx.fillRect(x1 - 1, y1 - 1, 2, 2)
+      }
+    }
+    // Points: soft glowing lights (not square vias, which read as more board), bigger and
+    // brighter the nearer; hubs a little more so.
+    const spr = glowSprite()
+    ctx.globalCompositeOperation = 'lighter'
+    for (let i = 0; i < stars.length; i++) {
+      const p = stars[i]
+      if (sa[i] < 0.02) continue
+      const f = depthF(p.k)
+      const s = (C.dot[0] + (C.dot[1] - C.dot[0]) * f) * (p.hub ? 1.3 : 1) * (p.back !== undefined ? 0.6 + 0.4 * p.back : 1) / sz[i]
+      ctx.globalAlpha = Math.min(1, (0.6 + 0.4 * f) * lift * sa[i])
+      ctx.drawImage(spr, sx[i] - s, sy[i] - s, s * 2, s * 2)
+    }
+    ctx.globalAlpha = 1
+    ctx.globalCompositeOperation = 'source-over'
+    // Pulses: a bright dot running a link, then hopping on to a linked one.
+    if (front) {
+      if (!reduced) {
+        while (sparks3d.length < C.pulses && links.length) {
+          const [a, b] = links[Math.floor(rand() * links.length)]
+          sparks3d.push({ a, b, u: 0, v: 0.5 + rand() * 0.7 })
+        }
+        for (const sp of sparks3d) {
+          sp.u += sp.v * dt * (1 + excite)
+          if (sp.u >= 1) {
+            const next = linked[sp.b].filter((j) => j !== sp.a)
+            if (!next.length || rand() < 0.15) sp.u = 2
+            else Object.assign(sp, { a: sp.b, b: next[Math.floor(rand() * next.length)], u: 0 })
+          }
+        }
+        sparks3d = sparks3d.filter((sp) => sp.u < 1)
+      }
+      // Drawn here for both halves (they're only a few dots).
+      ctx.fillStyle = hot(Math.min(1, 0.85 * lift))
+      for (const sp of sparks3d) {
+        const x = sx[sp.a] + (sx[sp.b] - sx[sp.a]) * sp.u
+        const y = sy[sp.a] + (sy[sp.b] - sy[sp.a]) * sp.u
+        const s = 1.6 + 1.6 * depthF(stars[sp.a].k + (stars[sp.b].k - stars[sp.a].k) * sp.u)
+        ctx.fillRect(x - s / 2, y - s / 2, s, s)
+      }
+    }
+  }
+
   function drawRings(now: number, dt: number): void {
     if (hubs.length && rand() < dt * (0.2 + 0.8 * intensity)) rings.push({ ...hubs[Math.floor(rand() * hubs.length)], age: 0 })
     rings = rings.filter((r) => (r.age += dt) < 2.2)
@@ -2627,13 +3417,15 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   let wave = 0
   let waveEls: HTMLElement[] = []
   /**
-   * What shakes is everything except where you're typing: typing in the terminal, the chrome
-   * around it (Quick replies and Queued included); typing in the Queued box, everything else, the
-   * big terminal included. Everything that moves also tears (see the rip below), so the one still
-   * thing is where you're looking.
+   * What shakes is each terminal tile on its own, Quick replies, and Queued (or, typing in the
+   * Queued box, the big terminal instead of Queued). The top bars (DeepStack's, the header) stay
+   * put. The tile list tears as one (its own filter, below), so rips run across the tiles.
    */
-  const WAVE_TERMINAL = '.sidebar, .header, .bottom-bar'
-  const WAVE_QUEUE = '.sidebar, .header, .bb-replies, .stage'
+  const WAVE_TERMINAL = '.sidebar .slot, .bb-slot.is-replies, .bb-slot.is-queue'
+  const WAVE_QUEUE = '.sidebar .slot, .bb-slot.is-replies, .stage'
+  /** Torn (and fringed) as a whole while the tiles in it shake: the stack, not its title bar. */
+  const RIP_SIDE = '.sidebar .stack-area'
+  let ripSide: HTMLElement | null = null
   let waveSel = WAVE_TERMINAL
   const clearWave = (el: HTMLElement) => {
     el.style.translate = ''
@@ -2652,10 +3444,6 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   /** The rip's two copies (the big terminal's and the sidebar's, see FxLayer ripFilter). */
   let ripMaps: Element[] = []
   let ripNoises: Element[] = []
-  /** The turbulent warp under the rip: scale px at full wave (pieces move up to half that); surgeP of reshuffles surge. */
-  const WARP = { scale: 28, surgeP: 0.12, surge: 2.6 }
-  let warpMaps: Element[] = []
-  let warpNoises: Element[] = []
   let ripAt = 0
   let tearsAt = 0
 
@@ -2722,32 +3510,33 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       waveEls = []
       waveSel = sel
     }
-    if (!waveEls.length) waveEls = [...document.querySelectorAll<HTMLElement>(waveSel)]
+    if (!waveEls.length) {
+      waveEls = [...document.querySelectorAll<HTMLElement>(waveSel)]
+      ripSide = document.querySelector<HTMLElement>(RIP_SIDE)
+    }
     const [r, g, b] = [ar, ag, ab]
     if (!ripMaps.length) {
       ripMaps = [...document.querySelectorAll('#fx-rip-map, #fx-rip-side-map')]
       ripNoises = [...document.querySelectorAll('#fx-rip-noise, #fx-rip-side-noise')]
-      warpMaps = [...document.querySelectorAll('#fx-rip-warp, #fx-rip-side-warp')]
-      warpNoises = [...document.querySelectorAll('#fx-rip-warp-noise, #fx-rip-side-warp-noise')]
     }
-    // Filters (the rip and the colour fringe) re-render whole panels, so they change ~20x a
+    // Filters (the rip and the colour fringe) re-render whole panels, so they change ~15x a
     // second; the shake below is a cheap transform and runs every frame.
     const refilter = !on || now >= ripAt
     if (on && refilter) {
-      ripAt = now + 50
+      ripAt = now + 66
       // Each reshuffle throws a little harder or softer, so the bands never settle into one stride.
       for (const m of ripMaps) m.setAttribute('scale', String(Math.round(1200 * wave * (0.7 + rand() * 0.6))))
       for (const n of ripNoises) n.setAttribute('seed', String(Math.floor(rand() * 1000)))
-      // The warp under the tear, by the same rules: follows the wave, re-rolled with the bands,
-      // and now and then it surges (like the long tears).
-      for (const m of warpMaps) m.setAttribute('scale', String(Math.round(WARP.scale * wave * (0.7 + rand() * 0.6) * (rand() < WARP.surgeP ? WARP.surge : 1))))
-      for (const n of warpNoises) n.setAttribute('seed', String(Math.floor(rand() * 1000)))
-    } else if (!on) for (const m of [...ripMaps, ...warpMaps]) m.setAttribute('scale', '0')
+    } else if (!on) for (const m of ripMaps) m.setAttribute('scale', '0')
     const ab2 = (3.6 * wave).toFixed(1)
     // The fringe's strength follows the wave too, so it dims to nothing instead of lingering at
     // full colour behind the see-through panels and then switching off.
     const fade = Math.min(1, wave * 1.6)
     const al = (n: number) => (n * fade).toFixed(3)
+    const fringe = () =>
+      `drop-shadow(-${ab2}px 0 0 rgba(${Math.min(255, r + 90)},255,${Math.min(255, b + 90)},${al(0.45)})) ` +
+      `drop-shadow(${ab2}px 0 0 rgba(${r >> 2},${Math.round(g * 0.55)},${b >> 2},${al(0.7)}))`
+    if (ripSide && refilter) ripSide.style.filter = on ? `url(#fx-rip-side) ${fringe()}` : ''
     for (const el of waveEls) {
       if (!on) {
         clearWave(el)
@@ -2759,43 +3548,38 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       const sy = (big ? (rand() - 0.5) * 8 : (rand() - 0.5) * 2) * wave
       el.style.translate = `${sx.toFixed(1)}px ${sy.toFixed(1)}px`
       el.style.rotate = `${((rand() - 0.5) * 0.6 * wave).toFixed(2)}deg`
-      if (!refilter) continue
-      // Rip the stack (and the big terminal, when you're typing in Queued) into sliding bands,
-      // then fringe in the theme's greens with a faint purple ghost.
-      el.style.filter =
-        (el.classList.contains('sidebar') ? `url(#fx-rip-side) ` : el.matches('.stage, .bottom-bar, .bb-replies') ? `url(#fx-rip) ` : '') +
-        `drop-shadow(-${ab2}px 0 0 rgba(${Math.min(255, r + 90)},255,${Math.min(255, b + 90)},${al(0.45)})) ` +
-        `drop-shadow(${ab2}px 0 0 rgba(${r >> 2},${Math.round(g * 0.55)},${b >> 2},${al(0.7)})) ` +
-        `drop-shadow(0 ${(Number(ab2) * 0.6).toFixed(1)}px 0 rgba(170,70,255,${al(0.22)}))`
+      // The tiles are torn and fringed with their list (above); the rest each on its own.
+      if (!refilter || el.classList.contains('slot')) continue
+      el.style.filter = (el.matches('.stage, .is-replies') ? `url(#fx-rip) ` : '') + fringe()
     }
     waveShown = on
-    if (!on) waveEls = []
+    if (!on) {
+      waveEls = []
+      ripSide = null
+    }
   }
 
 
   /**
    * While you type, the pieces you aren't typing in (each sidebar tile on its own, Quick replies,
-   * and Queued unless it has focus) break loose in depth: random kicks shove them back or forward
-   * and tilt them, and a stiff, slightly bouncy spring hauls them home, so they strain against
-   * their slots. Now and then one is thrown deep. Off the moment the keys stop kicking, they
-   * settle in ~0.3s and the transform is cleared.
+   * and Queued unless it has focus) glitch in depth: each holds a depth for a moment (`hold` ms,
+   * shorter the harder you type), then jumps straight to another, no easing, like a frame
+   * dropping or a signal re-syncing. Most jumps are `small` px, `bigP` of them `big`, and now and
+   * then (`stutterP`) a stutter of quick snaps back and forth. Tilt (`tilt` deg) snaps with it.
+   * Each piece on its own timer. When the keys stop, each snaps home on its next jump and the
+   * transform is cleared. The jitter and tears (drawWave) sit outside them, so they aren't scaled.
    */
   const SHATTER = {
-    k: 420,
-    damp: 0.45,
-    /** Kicks per piece per second at full wave. */
-    rate: 9,
-    /** Kick velocity: depth px/s and tilt deg/s, at full wave. */
-    vz: [400, 1300],
-    vr: [40, 150],
-    bigP: 0.08,
-    big: 3,
-    /** Depth jitter (px) at full wave. */
-    tremble: 1.6,
-    zRange: [-260, 90],
+    hold: [50, 160],
+    small: [12, 40],
+    big: [70, 140],
+    bigP: 0.2,
+    stutterP: 0.05,
+    tilt: [2, 6],
     perspective: 700
   }
-  type Body = { z: number; vz: number; rx: number; vrx: number; ry: number; vry: number }
+  /** A piece's depth and tilt (held), when it next jumps, and stutter snaps still to come. */
+  type Body = { z: number; rx: number; ry: number; next: number; stutter: number }
   const SHATTER_SEL = '.sidebar .slot-body, .bb-replies, .bb-queue'
   const bodies = new Map<HTMLElement, Body>()
   let shatterEls: HTMLElement[] = []
@@ -2804,7 +3588,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     el.style.transform = ''
     el.style.willChange = ''
   }
-  function drawShatter(dt: number): void {
+  function drawShatter(): void {
     const on = typingGlitch && wave > 0.015 && !reduced && !document.documentElement.classList.contains('is-hinging')
     if (!on && !bodies.size) return
     if (!on && document.documentElement.classList.contains('is-hinging')) {
@@ -2820,39 +3604,43 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       const typingIn = document.activeElement?.closest('.bb-queue')
       shatterEls = [...document.querySelectorAll<HTMLElement>(SHATTER_SEL)].filter((el) => el !== typingIn)
     }
-    const step = Math.min(dt, 0.033)
-    const c = 2 * Math.sqrt(SHATTER.k) * SHATTER.damp
     const sign = () => (rand() < 0.5 ? -1 : 1)
-    if (on) {
-      for (const el of shatterEls) {
-        if (!bodies.has(el)) bodies.set(el, { z: 0, vz: 0, rx: 0, vrx: 0, ry: 0, vry: 0 })
-        if (rand() >= step * SHATTER.rate * wave) continue
-        const b = bodies.get(el)!
-        const big = rand() < SHATTER.bigP ? SHATTER.big : 1
-        // Big ones mostly fly away from you, into the screen.
-        b.vz += span(SHATTER.vz) * wave * big * (big > 1 ? (rand() < 0.8 ? -1 : 1) : sign())
-        b.vrx += span(SHATTER.vr) * wave * Math.sqrt(big) * sign()
-        b.vry += span(SHATTER.vr) * wave * Math.sqrt(big) * sign() * 0.7
-      }
-    }
+    if (on) for (const el of shatterEls) if (!bodies.has(el)) bodies.set(el, { z: 0, rx: 0, ry: 0, next: now + rand() * 120, stutter: 0 })
     const typingIn = document.activeElement?.closest('.bb-queue')
     for (const [el, b] of bodies) {
-      b.vz += (-SHATTER.k * b.z - c * b.vz) * step
-      b.vrx += (-SHATTER.k * b.rx - c * b.vrx) * step
-      b.vry += (-SHATTER.k * b.ry - c * b.vry) * step
-      b.z = Math.max(SHATTER.zRange[0], Math.min(SHATTER.zRange[1], b.z + b.vz * step))
-      b.rx = Math.max(-18, Math.min(18, b.rx + b.vrx * step))
-      b.ry = Math.max(-18, Math.min(18, b.ry + b.vry * step))
-      const settled = Math.abs(b.z) + Math.abs(b.vz) * 0.02 + Math.abs(b.rx) + Math.abs(b.ry) + (Math.abs(b.vrx) + Math.abs(b.vry)) * 0.02 < 0.25
-      // Whatever you start typing in, or anything at rest once the keys stop, goes home for good.
-      if (el === typingIn || !el.isConnected || (!on && settled)) {
+      // Whatever you start typing in goes home for good.
+      if (el === typingIn || !el.isConnected) {
         clearShatter(el)
         bodies.delete(el)
         continue
       }
-      const z = b.z + (on ? (rand() - 0.5) * 2 * SHATTER.tremble * wave : 0)
+      if (now < b.next) continue
+      if (!on) {
+        // Keys stopped: home on this jump, and done.
+        clearShatter(el)
+        bodies.delete(el)
+        continue
+      }
+      // The big cards (Quick replies, Queued) move much less than the tiles: at their size, the
+      // same depth reads as a huge lurch.
+      const heft = el.matches('.bb-replies, .bb-queue') ? 0.35 : 1
+      if (b.stutter > 0) {
+        // Mid-stutter: snap back the other way, fast.
+        b.stutter--
+        b.z = -b.z * (0.6 + rand() * 0.5)
+        b.next = now + 16 + rand() * 17
+      } else {
+        const r = rand()
+        b.z = (r < SHATTER.bigP ? span(SHATTER.big) : span(SHATTER.small)) * sign() * heft * (0.5 + 0.5 * wave)
+        // Now and then back home for a beat, so it isn't always off its slot.
+        if (r > 0.9) b.z = 0
+        b.rx = span(SHATTER.tilt) * sign() * heft * (b.z ? 1 : 0)
+        b.ry = span(SHATTER.tilt) * sign() * 0.7 * heft * (b.z ? 1 : 0)
+        b.stutter = rand() < SHATTER.stutterP ? 2 + Math.floor(rand() * 2) : 0
+        b.next = now + span(SHATTER.hold) * (1.3 - 0.6 * wave)
+      }
       el.style.willChange = 'transform'
-      el.style.transform = `perspective(${SHATTER.perspective}px) translateZ(${z.toFixed(1)}px) rotateX(${b.rx.toFixed(2)}deg) rotateY(${b.ry.toFixed(2)}deg)`
+      el.style.transform = `perspective(${SHATTER.perspective}px) translateZ(${b.z.toFixed(1)}px) rotateX(${b.rx.toFixed(2)}deg) rotateY(${b.ry.toFixed(2)}deg)`
     }
   }
 

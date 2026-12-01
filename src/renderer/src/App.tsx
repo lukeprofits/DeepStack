@@ -9,8 +9,10 @@ import { GearIcon } from './components/icons'
 import { HeaderTitle } from './components/HeaderTitle'
 import { Clock } from './components/Clock'
 import { FxLayer } from './components/FxLayer'
+import { Flashlight } from './components/Flashlight'
 import { Sidebar } from './components/Sidebar'
 import { focusMainTerminal, Stage, type Preview, type StageVisual } from './components/Stage'
+import { clickedSwitchRecently } from './lib/clickSwitch'
 import { stack } from './lib/port'
 import { displayName, homeDir, setHome, setStackOrder, stackPosition } from './lib/session'
 import { applyTheme, sessionColor } from './lib/theme'
@@ -84,7 +86,27 @@ export function App() {
   const composerRef = useRef({ mode: composerMode, text: composerText, sessionId: null as string | null })
   /** The queued message being rewritten in the Queued input (mode 'revise'). */
   const [reviseId, setReviseId] = useState<string | null>(null)
+  /** Half-typed Queued drafts of the sessions you've switched away from, put back when you return. */
+  const drafts = useRef(new Map<string, { mode: ComposerMode; text: string; reviseId: string | null; focused: boolean }>())
+  /** The composer was reopened with a stashed draft you weren't typing in: don't take focus. */
+  const [quietOpen, setQuietOpen] = useState(false)
   composerRef.current = { ...composerRef.current, mode: composerMode, text: composerText }
+  const reviseIdRef = useRef(reviseId)
+  reviseIdRef.current = reviseId
+  /**
+   * Whether your last key or click was in the Queued input. A switch moves focus to the new
+   * terminal by itself, so focus at that moment can't tell whether you were typing there.
+   */
+  const inQueued = useRef(false)
+  useEffect(() => {
+    const mark = (e: Event) => (inQueued.current = !!(e.target as HTMLElement | null)?.closest?.('.bb-qinput'))
+    window.addEventListener('pointerdown', mark, true)
+    window.addEventListener('keydown', mark, true)
+    return () => {
+      window.removeEventListener('pointerdown', mark, true)
+      window.removeEventListener('keydown', mark, true)
+    }
+  }, [])
 
   useEffect(() => {
     const offState = stack.onState((s) => {
@@ -136,22 +158,31 @@ export function App() {
     const p = previewRef.current
     if (p && activeId === p.to) setPreview(null)
     else if (p && activeId !== p.from) setPreview(null)
-    if (prevActive.current && activeId !== prevActive.current) setInputBlockedUntil(Date.now() + SWITCH_GUARD_MS)
+    if (prevActive.current && activeId !== prevActive.current && !clickedSwitchRecently()) setInputBlockedUntil(Date.now() + SWITCH_GUARD_MS)
     prevActive.current = activeId
   }, [activeId])
 
-  // A half-typed hold or queue draft is queued on the session it was written for.
+  // Switching away keeps a half-typed draft (queue, hold, finish-then-send or a revise) with the
+  // session it was written for, untouched; coming back puts it back in the Queued input.
   useEffect(() => {
     const c = composerRef.current
-    if (c.mode === 'hold' || c.mode === 'queue') {
-      if (c.text.trim() && c.sessionId && c.sessionId !== activeId) void stack.deliver({ t: 'deliver', id: c.sessionId, text: c.text, mode: 'enqueue' })
-      setComposerMode(null)
-      setComposerText('')
-    } else if (c.mode === 'revise') {
-      // A revise belongs to the session it was opened on: switching away drops it unchanged.
+    if (c.mode && c.sessionId && c.sessionId !== activeId) {
+      if (c.text.trim() || c.mode === 'revise') {
+        const focused = inQueued.current
+        drafts.current.set(c.sessionId, { mode: c.mode === 'hold' ? 'queue' : c.mode, text: c.text, reviseId: c.mode === 'revise' ? reviseIdRef.current : null, focused })
+      }
       setReviseId(null)
       setComposerMode(null)
       setComposerText('')
+    }
+    const d = activeId ? drafts.current.get(activeId) : undefined
+    if (activeId && d) {
+      drafts.current.delete(activeId)
+      composerRef.current.sessionId = activeId
+      setQuietOpen(!d.focused)
+      setReviseId(d.reviseId)
+      setComposerText(d.text)
+      setComposerMode(d.mode)
     }
   }, [activeId])
 
@@ -160,6 +191,7 @@ export function App() {
   }, [state?.hold])
 
   const enterHold = useCallback(() => {
+    setQuietOpen(false)
     setPreview(null)
     void stack.intent({ t: 'setHold', hold: true })
     composerRef.current.sessionId = stateRef.current?.activeId ?? null
@@ -265,6 +297,7 @@ export function App() {
     const r = await stack.deliver({ t: 'deliver', id, text, mode, itemId })
     if (r?.loadIntoComposer) {
       composerRef.current.sessionId = id
+      setQuietOpen(false)
       setComposerText(r.loadIntoComposer)
       setComposerMode('edit')
     } else if (mode !== 'enqueue') focusMainTerminal()
@@ -278,12 +311,14 @@ export function App() {
   }
 
   const onOpenQueue = () => {
+    setQuietOpen(false)
     composerRef.current.sessionId = activeId
     setComposerText('')
     setComposerMode('queue')
   }
 
   const onRevise = (q: QueueItem) => {
+    setQuietOpen(false)
     composerRef.current.sessionId = activeId
     setReviseId(q.id)
     setComposerText(q.text)
@@ -399,6 +434,14 @@ export function App() {
                 {waiting.length} approval{waiting.length === 1 ? '' : 's'} waiting
               </button>
             )}
+            <button
+              className={`header-action is-auto-approve ${state.settings.autoApprove ? 'is-on' : ''}`}
+              onClick={() => void stack.intent({ t: 'setSettings', settings: { autoApprove: !state.settings.autoApprove } })}
+              title="Auto-approve: plain yes/no permission prompts are answered for you (“don't ask again” when offered, else “Yes”). Questions with their own answers, typed answers and the plan review are left to you."
+              aria-pressed={!!state.settings.autoApprove}
+            >
+              auto-approve {state.settings.autoApprove ? 'on' : 'off'}
+            </button>
             {conn === 'closed' && <span className="header-meta">reconnecting…</span>}
             {state.hold && (
               <button className="header-action" onClick={() => runCommand('advance')}>
@@ -467,6 +510,7 @@ export function App() {
           settings={state.settings}
           composerMode={composerMode}
           composerText={composerText}
+          quietOpen={quietOpen}
           setComposerText={setComposerText}
           onComposerSubmit={onComposerSubmit}
           onComposerClose={onComposerClose}
@@ -514,6 +558,7 @@ export function App() {
         />
       )}
     </div>
+    <Flashlight />
     </>
   )
 }

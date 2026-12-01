@@ -118,6 +118,18 @@ function AutoSwitch({ settings }: { settings: Settings }) {
           <Toggle label="Jump to approvals" checked={settings.grabApprovals ?? true} disabled={settings.advanceMode === 'off'} onChange={(v) => set({ grabApprovals: v })} />
         </SettingRow>
         <SettingRow
+          label="Auto-approve"
+          desc="Plain yes/no permission prompts are answered for you: “Yes, and don't ask again” when offered, else “Yes”. Questions with their own answers, typed answers and the plan review are left to you."
+        >
+          <Toggle label="Auto-approve" checked={!!settings.autoApprove} onChange={(v) => set({ autoApprove: v })} />
+        </SettingRow>
+        <SettingRow
+          label="Remote Control button"
+          desc="Shows “/rc *” next to the DeepStack name. One tap resumes every stacked session (not parked ones) and runs /rc in each, so they're all ready to connect to."
+        >
+          <Toggle label="Remote Control button" checked={!!settings.rcButton} onChange={(v) => set({ rcButton: v })} />
+        </SettingRow>
+        <SettingRow
           label="Snap to higher sessions"
           desc="Jump the moment a session above finishes or needs you, even mid-typing. Your text stays in that terminal."
           disabled={settings.advanceMode !== 'priority'}

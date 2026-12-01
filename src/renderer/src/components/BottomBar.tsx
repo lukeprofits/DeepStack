@@ -18,6 +18,8 @@ interface Props {
   settings: Settings
   composerMode: ComposerMode
   composerText: string
+  /** Reopened with a draft you'd left (switching back): show it without taking focus. */
+  quietOpen?: boolean
   setComposerText: (t: string) => void
   onComposerSubmit: (text: string) => void
   onComposerClose: () => void
@@ -103,7 +105,8 @@ function QueueInput(p: Props) {
   const open = !!p.composerMode
   // Opened from elsewhere (Space during a send-off, Revise, a long quick reply): take focus.
   useEffect(() => {
-    if (p.composerMode) inputRef.current?.focus()
+    if (p.composerMode && !p.quietOpen) inputRef.current?.focus()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.composerMode, p.reviseId])
 
   // Numbered as listed: newest first.
@@ -198,8 +201,14 @@ function QueuePanel(p: Props) {
 export function BottomBar(p: Props) {
   return (
     <footer className="bottom-bar">
-      <QuickReplies settings={p.settings} disabled={!p.sessionId} onPill={p.onPill} onEdit={p.onEditReplies} />
-      <QueuePanel {...p} />
+      {/* Each card in a slot: the Hacker typing glitch goes on the slot (screen space), the card's
+          own depth motion inside it, so the glitch isn't scaled with the depth. */}
+      <div className="bb-slot is-replies">
+        <QuickReplies settings={p.settings} disabled={!p.sessionId} onPill={p.onPill} onEdit={p.onEditReplies} />
+      </div>
+      <div className="bb-slot is-queue">
+        <QueuePanel {...p} />
+      </div>
     </footer>
   )
 }

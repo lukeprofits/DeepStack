@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { glitchPanel } from '../lib/thumbGlitch'
+import { clickedSwitchRecently, settleFocus } from '../lib/clickSwitch'
 import type { TerminalTheme, SendOffReason } from '../../../shared/types'
 import { TerminalLayer, type TerminalLayerHandle } from './TerminalLayer'
-import { fxBurst, fxField, fxLasso, fxPit } from '../lib/fxField'
+import { fxBurst, fxField, fxLasso, fxLassoOut, fxPit } from '../lib/fxField'
 
 /** A switch the parent wants to show: animate `from` back into its slot, revealing `to`. */
 export interface Preview {
@@ -50,6 +51,11 @@ const OUT_END = 0.7
 const IN_START = 0.3
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v))
+/** 0 below a, 1 above b, eased in between. */
+const smoothstep = (a: number, b: number, v: number) => {
+  const x = clamp01((v - a) / (b - a))
+  return x * x * (3 - 2 * x)
+}
 
 /** Corner radius of the tether's bends. */
 const TETHER_RADIUS = 8
@@ -160,28 +166,32 @@ function slotTarget(id: string): DOMRect | null {
 /**
  * Hacker: the switch is a catch and a throw. The next window comes flying past from far out
  * (somewhere off to the right, random each time); the dot's line lashes out like a lasso, catches
- * it and reels it into the stage with a springy overshoot. The current one is swung on its line
- * like a sling around its dot, let go, and flung off tumbling into the background.
+ * it and reels it into the stage with a springy overshoot. The current one holds a beat while its
+ * line snaps taut, then is shoved off-centre straight into the abyss, spinning as it falls.
  * ms: how long a switch takes, clicked or sent off (the same either way). outEnd/inStart: where in
  * it the thrown window's part ends and the incoming one's starts: the incoming waits until the
  * throw has been watched well down the shaft (and blown up). perspective: viewer distance (× stage width).
- * catchAt/releaseAt: when in each window's part of the switch the catch / the release happens;
- * lasso: how long (of the incoming part) the line takes to reach it; snap: how long the let-go
- * line takes to whip back. slabs/echo: thickness, smear.
+ * catchAt/releaseAt: when in each window's part of the switch the catch / the shove happens;
+ * lasso: how long (of the incoming part) the line takes to reach it. slabs/echo: thickness, smear.
  */
 const HINGE = {
   ms: 2000,
   outEnd: 0.6,
-  inStart: 0.5,
+  inStart: 0.6,
   perspective: 2.2,
   slabs: [16],
   echo: [1.6, 3.6],
   catchAt: [0.26, 0.34],
   lasso: 0.16,
-  releaseAt: [0.26, 0.32],
-  snap: 0.1,
+  releaseAt: [0.03, 0.05],
+  /** The let-go (of the outgoing part): how long the line takes to drain into the pit, and how
+      much of that it stays whole while the energy surges down it. */
+  drain: 0.36,
+  drainHold: 0.3,
+  /** How soon (of the outgoing part) the thrown window's line pulls straight once the swing starts. */
+  taut: 0.06,
   /** How deep a thrown window falls (× stage width): down the shaft until it's a speck. */
-  sinkDepth: 110,
+  sinkDepth: 146,
   /** How far round (rad) the whirlpool winds a thrown window on its way down. */
   swirl: 2.4
 }
@@ -254,10 +264,12 @@ interface Flight {
   roll: number
   short: number
   uc: number
-  /** The throw: swing direction, release moment, tumble. */
+  /** The throw: swing direction (the incoming window's), the shove's moment, tumble. */
   swing: number
   ur: number
   tumble: V3
+  /** Where the shove lands on the window (× its half-size, off-centre so it spins), its sideways drift (× W), and its roll. */
+  shove: [number, number, number, number, number]
 }
 const rollFlight = (): Flight => ({
   dy: rnd(-0.05, 0.05),
@@ -266,7 +278,8 @@ const rollFlight = (): Flight => ({
   uc: rnd(HINGE.catchAt[0], HINGE.catchAt[1]),
   swing: sgn(),
   ur: rnd(HINGE.releaseAt[0], HINGE.releaseAt[1]),
-  tumble: [rnd(-40, 40), rnd(-70, 70), rnd(-60, 60)]
+  tumble: [rnd(-40, 40), rnd(-70, 70), rnd(-25, 25)],
+  shove: [rnd(-0.35, 0.35), rnd(-0.35, 0.35), rnd(-0.2, 0.2), rnd(-0.2, 0.2), rnd(-90, 90)]
 })
 
 const hingedFlights = () =>
@@ -321,10 +334,12 @@ export function Stage(props: Props) {
   const slabEls = useRef<(HTMLDivElement | null)[]>([])
   const echoEls = useRef<(HTMLDivElement | null)[]>([])
   /** Each window's pose and corners last frame (for the smear and its speed), and the throw's
-      release state (its pose and velocity, and where the line let go). */
+      release state (its pose and velocity). */
   const lastPose = useRef<[Pose | null, Pose | null]>([null, null])
   const lastCorners = useRef<[[number, number][] | null, [number, number][] | null]>([null, null])
-  const release = useRef<{ pose: Pose; vel: Pose; at: [number, number] | null } | null>(null)
+  const release = useRef<{ pose: Pose; vel: Pose } | null>(null)
+  /** Where on the thrown window's left edge its line is hooked (0 top, 1 bottom), fixed for the throw. */
+  const outPin = useRef<number | null>(null)
   /** Whether this throw's burst has gone off. */
   const burst = useRef(false)
   /** The swing's dressing (HINGE_FX), per window [in, out]: filled afterimages, red/cyan frame copies, the rig. */
@@ -374,7 +389,7 @@ export function Stage(props: Props) {
    * window and meets its border at the nearest point, so it never points at nothing.
    */
   const placeTether = useCallback(
-    (svg: SVGSVGElement | null, id: string | null, win: Edge | null, dotOpacity: number): [number, number][] | null => {
+    (svg: SVGSVGElement | null, id: string | null, win: Edge | null, dotOpacity: number, straighten = 0, pin?: [number, number]): [number, number][] | null => {
       if (!svg) return null
       const d = id ? markerCenter(id) : null
       const path = svg.querySelector(':scope > path')
@@ -391,7 +406,21 @@ export function Stage(props: Props) {
       const ex = edgeX - TETHER_ELBOW_GAP
       const r = Math.min(TETHER_RADIUS, Math.abs(dy) / 2, (ex - d.x) / 2, TETHER_ELBOW_GAP)
       let dAttr: string
-      if (Math.abs(dy) < 0.5 || r <= 0) {
+      // The line's path, dot to window (the elbow's corners, not its rounding), for the lasso's energy.
+      let pts: [number, number][] = [[d.x, d.y], [ex, d.y], [ex, ty], [Math.max(ex, endX), ty]]
+      if (straighten > 0) {
+        // Pulled taut (a thrown window, falling away): the elbow's corners ease onto a straight
+        // line from the dot to the window, diagonally, at a fixed point on its edge (pin) so it
+        // stays hooked on the same spot as the window turns and falls.
+        const k = Math.min(1, straighten)
+        const [px, py] = pin ?? [endX, ty]
+        const my = lerp(ty, py, k)
+        const tx = Math.max(d.x, lerp(endX, px + 1, k))
+        const p1: [number, number] = [lerp(ex, lerp(d.x, tx, 1 / 3), k), lerp(d.y, lerp(d.y, my, 1 / 3), k)]
+        const p2: [number, number] = [lerp(ex, lerp(d.x, tx, 2 / 3), k), lerp(ty, lerp(d.y, my, 2 / 3), k)]
+        pts = [[d.x, d.y], p1, p2, [tx, my]]
+        dAttr = `M${d.x} ${d.y}L${p1[0]} ${p1[1]}L${p2[0]} ${p2[1]}L${tx} ${my}`
+      } else if (Math.abs(dy) < 0.5 || r <= 0) {
         dAttr = `M${d.x} ${d.y}H${Math.max(d.x, endX)}`
       } else {
         const s = Math.sign(dy)
@@ -418,8 +447,7 @@ export function Stage(props: Props) {
       const shown = clamp01(Math.min(d.y - d.clipTop, d.clipBottom - d.y) / (2 * DOT_CORE) + 0.5)
       svg.style.opacity = String(dotOpacity * shown)
       svg.style.setProperty('--c', colorOf(id))
-      // The line's path, dot to window (the elbow's corners, not its rounding), for the lasso's energy.
-      return [[d.x, d.y], [ex, d.y], [ex, ty], [Math.max(ex, endX), ty]]
+      return pts
     },
     [colorOf]
   )
@@ -450,8 +478,17 @@ export function Stage(props: Props) {
       })
       onVisual({ bigId: a.from, landingId: null, ms: CANCEL_MS })
     }
+    // Brought up to date now, not at the next render: a click that lands mid-switch calls this then
+    // start() straight away, which would otherwise read the old front and layers (and could put
+    // the same session in both layers, drawn one over the other).
+    const layersNow: [string | null, string | null] = [...state.current.layers]
+    const frontNow = a.target === 1 ? b : f
+    layersNow[a.target === 1 ? f : b] = null
+    state.current = { ...state.current, layers: layersNow, front: frontNow, displayed: layersNow[frontNow] }
     setAnimating(false)
     setSettled((n) => n + 1)
+    // A switch you clicked: once the layers have swapped, the keyboard is in the new terminal.
+    if (a.target === 1 && clickedSwitchRecently(a.ms + 3000)) requestAnimationFrame(() => requestAnimationFrame(settleFocus))
   }, [onVisual])
 
   // Runs after the commit that hid the finished layer, before paint.
@@ -481,6 +518,7 @@ export function Stage(props: Props) {
     fxField[1].s = 0
     fxPit.s = 0
     fxLasso.s = 0
+    fxLassoOut.s = 0
     for (const g of [...slabEls.current, ...echoEls.current, ...trailEls.current, ...splitEls.current]) {
       if (!g) continue
       g.style.opacity = '0'
@@ -495,7 +533,8 @@ export function Stage(props: Props) {
     lastCorners.current = [null, null]
     release.current = null
     burst.current = false
-    for (const svg of [connectorRef.current, connectorOutRef.current]) svg?.classList.remove('is-lassoing', 'is-caught', 'is-snapped')
+    outPin.current = null
+    for (const svg of [connectorRef.current, connectorOutRef.current]) svg?.classList.remove('is-lassoing', 'is-caught', 'is-draining')
     // The incoming frame has landed exactly on the stage's border: take over without a colour fade.
     const stage = frameRef.current
     if (stage?.classList.contains('is-switching')) {
@@ -716,47 +755,63 @@ export function Stage(props: Props) {
     return { pose, s: u <= fl.uc ? -1 : (u - fl.uc) / (1 - fl.uc) }
   }
 
-  /** The current window: swung on its line around its dot, let go at fl.ur, then flung. v: 0..1. */
-  const throwPose = (fl: Flight, v: number, W: number, st: DOMRect, dot: [number, number]): Pose => {
-    const ex = st.left + st.width / 2
-    const ey = st.top + st.height / 2
-    const sling = (vv: number): Pose => {
-      const w = Math.pow(clamp01(vv / fl.ur), 2)
-      const e: V3 = [fl.swing * 8 * w, 30 * w, fl.swing * 30 * w]
-      // Swung about the dot (the pivot), pulled a little outward as the line goes taut.
-      const c0q: V3 = [ex - dot[0], ey - dot[1], 0]
-      const r = apply3(euler(e), c0q)
-      const len = Math.hypot(c0q[0], c0q[1]) || 1
-      const pull = 0.1 * W * w
-      return { e, t: [r[0] - c0q[0] + (c0q[0] / len) * pull, r[1] - c0q[1] + (c0q[1] / len) * pull, r[2] - 0.15 * W * w] }
-    }
-    if (v <= fl.ur) return sling(v)
-    // Let go: carry on with the velocity and spin it had, tumbling, into the deep background.
+  /**
+   * The current window: it holds still for a beat (fl.ur) while its line snaps taut, then is
+   * shoved straight into the abyss from where it sits (no windup). The shove lands a little
+   * off-centre (fl.shove), so it picks up a spin: top or bottom pushed in first (pitch), one side
+   * (yaw), and some roll. v: 0..1.
+   */
+  const throwPose = (fl: Flight, v: number, W: number): Pose => {
+    if (v <= fl.ur) return { e: [0, 0, 0], t: [0, 0, 0] }
     if (!release.current) {
-      const a = sling(fl.ur)
-      const b = sling(fl.ur - 0.02)
+      const [hx, hy, sx, sy, roll] = fl.shove
       release.current = {
-        pose: a,
-        vel: { e: a.e.map((x, n) => (x - b.e[n]) / 0.02) as V3, t: a.t.map((x, n) => (x - b.t[n]) / 0.02) as V3 },
-        at: null
+        pose: { e: [0, 0, 0], t: [0, 0, 0] },
+        // Spin (deg per unit of the throw), from where it was hit; the push in, and a little sideways.
+        vel: { e: [-hy * 460, hx * 460, roll], t: [sx * W, sy * W, -3 * W] }
       }
     }
     // Cast down the shaft: the background is a bottomless pit seen from above and the window falls
-    // away into it, shrinking fast toward the centre (perspective does most of it: even a steady
-    // fall shrinks quickly at first) until it's a speck. Its sideways offset shrinks with it.
+    // away into it toward the centre until it's a speck. Paced by its size on screen, not its
+    // depth: it shrinks at a steady rate (log-scale), which reads as an even fall (a steady fall
+    // in depth collapses to a speck almost at once, then hangs). It reaches the burst at the same
+    // size as before, then keeps going. Eased in over the first moments, from the shove.
     const { pose: rp, vel } = release.current
     const dv = v - fl.ur
     const k = dv / (1 - fl.ur)
-    const g = Math.pow(k, 1.3)
+    const P = HINGE.perspective * W
+    const z0 = Math.max(0, -rp.t[2])
+    const s0 = P / (P + z0)
+    const sBurst = P / (P + z0 + HINGE.sinkDepth * W * Math.pow(HINGE_FX.burstAt, 1.3))
+    const h = (kk: number) => (kk < 0.08 ? (kk * kk) / 0.16 : kk - 0.04)
+    const s = s0 * Math.pow(sBurst / s0, h(k) / h(HINGE_FX.burstAt))
+    // One motion through the let-go: it carries on at exactly the speed and spin it had, which
+    // then die away (an exponential approach, so there's no step) as the pit takes over.
+    const carry = (tau: number) => tau * (1 - Math.exp(-dv / tau))
+    const ct = carry(0.08)
+    const cr = carry(0.15)
+    const depth = P / s - P + Math.max(0, -vel.t[2]) * ct
+    // How far along (0 at the let-go, 1 at the burst): the pull to the centre and the winding, on
+    // a gentle curve (not the shrink, which is steepest right at the let-go).
+    const g = Math.min(1, Math.pow(k / HINGE_FX.burstAt, 1.3))
     // Caught by the whirlpool: its offset from the centre winds round (the same way the pit
     // turns) as it closes in, and it rolls with the current.
     const swirl = HINGE.swirl * g
-    const ox = (rp.t[0] + vel.t[0] * dv * 0.12) * (1 - g)
-    const oy = (rp.t[1] + vel.t[1] * dv * 0.12) * (1 - g)
+    const ox = (rp.t[0] + vel.t[0] * ct) * (1 - g)
+    const oy = (rp.t[1] + vel.t[1] * ct) * (1 - g)
     const [c, sn] = [Math.cos(swirl), Math.sin(swirl)]
+    // The tumble eases in, each axis turning the way the shove was already turning it. Tilt
+    // (pitch, yaw) is kept to a lean so it stays facing you all the way down: turned edge-on it's
+    // hidden (never shown from behind), which cut it out in a couple of frames. Roll is free.
+    const tk = Math.min(1, k / 0.25)
+    const tIn = tk * tk * (3 - 2 * tk)
+    const lean = (deg: number) => 38 * Math.tanh(deg / 38)
     return {
-      e: rp.e.map((x, n) => x + vel.e[n] * dv * 0.25 + fl.tumble[n] * dv + (n === 2 ? (swirl * 180) / Math.PI * 0.8 : 0)) as V3,
-      t: [ox * c - oy * sn, ox * sn + oy * c, rp.t[2] - HINGE.sinkDepth * W * g]
+      e: rp.e.map((x, n) => {
+        const a = x + vel.e[n] * cr + Math.abs(fl.tumble[n]) * Math.sign(vel.e[n] || 1) * dv * tIn
+        return n === 2 ? a + (swirl * 180) / Math.PI * 0.2 : lean(a)
+      }) as V3,
+      t: [ox * c - oy * sn, ox * sn + oy * c, -depth]
     }
   }
 
@@ -839,10 +894,11 @@ export function Stage(props: Props) {
       // centre, where it shrinks to). The backdrop eases it shut once the switch is done.
       if (st) Object.assign(fxPit, { x0: st.left, y0: st.top, x1: st.right, y1: st.bottom, s: clamp01((v - fl.ur + 0.1) / 0.1) })
       const out = st
-        ? placeFlight(f, ghostRef.current, plateRef.current, a.from, throwPose(fl, v, W, st, dotOut), 1, {
-            // Harder and harder to see through the mist as it sinks, then gone in a couple of
-            // frames: it blows up.
-            fade: Math.min(clamp01((HINGE_FX.burstAt + 0.04 - flungK) / 0.04), 1 - 0.65 * clamp01(flungK / HINGE_FX.burstAt)),
+        ? placeFlight(f, ghostRef.current, plateRef.current, a.from, throwPose(fl, v, W), 1, {
+            // Harder and harder to see through the mist as it sinks, then it dissolves into its own
+            // explosion: faded out across the flash and while the smoke swells (not cut off in a
+            // couple of frames before the smoke is there, which read as a layer just ending).
+            fade: (1 - smoothstep(HINGE_FX.burstAt - 0.03, HINGE_FX.burstAt + 0.2, flungK)) * (1 - 0.65 * clamp01(flungK / HINGE_FX.burstAt)),
             rig: v <= fl.ur ? Math.pow(v / fl.ur, 0.7) : 0,
             // The force field eases off as it falls away.
             field: 1 - flungK,
@@ -859,21 +915,41 @@ export function Stage(props: Props) {
       // The green mist it's swallowed by as it sinks.
       ghostRef.current?.style.setProperty('--mist', (0.9 * clamp01(flungK / HINGE_FX.burstAt)).toFixed(3))
       const svgOut = connectorOutRef.current
+      // The point the line hooks onto: where it met the window's edge at rest (level with the
+      // dot), held as a spot on the window so it doesn't slide along the edge as it turns.
+      let pin: [number, number] | undefined
+      if (out) {
+        const [c0, , , c3] = out.corners
+        if (outPin.current === null) {
+          const h = Math.max(1, out.edge.bottom - out.edge.top)
+          const inset = Math.min(TETHER_RADIUS + 6, h / 2) / h
+          outPin.current = Math.min(Math.max((dotOut[1] - c0[1]) / (c3[1] - c0[1] || 1), inset), 1 - inset)
+        }
+        const f = outPin.current
+        pin = [lerp(c0[0], c3[0], f), lerp(c0[1], c3[1], f)]
+      }
       if (out && svgOut) {
         if (v <= fl.ur) {
           release.current = null
-          svgOut.classList.remove('is-snapped')
-          placeTether(svgOut, a.from, out.edge, 1)
+          svgOut.classList.remove('is-draining')
+          svgOut.style.setProperty('--drain', '0')
+          // Pulled straight (diagonally to the window) as soon as the swing starts, and kept so.
+          placeTether(svgOut, a.from, out.edge, 1, easeOut(clamp01(v / HINGE.taut)), pin)
+          fxLassoOut.s = 0
         } else {
-          // The line lets go and whips back to the dot.
-          const rel = release.current
-          if (rel && !rel.at) rel.at = out.mid
-          const at = rel?.at ?? out.mid
-          const k = clamp01((v - fl.ur) / HINGE.snap)
-          const x = lerp(at[0], dotOut[0] + 12, easeOut(k))
-          const y = lerp(at[1], dotOut[1], easeOut(k))
-          svgOut.classList.add('is-snapped')
-          placeTether(svgOut, a.from, k < 1 ? { left: x, top: y - 1, bottom: y + 1 } : null, 1 - k)
+          // Let go, the lasso's catch in reverse: the line stays hooked on the falling window while
+          // the energy surges down it into the pit, then it drains in after the window, dot end
+          // first, and the dot lets off a shockwave (CSS, .is-draining).
+          if (!svgOut.classList.contains('is-draining')) {
+            void svgOut.getBoundingClientRect()
+            svgOut.classList.add('is-draining')
+          }
+          const dk = (v - fl.ur) / HINGE.drain
+          const k = easeIn(clamp01((dk - HINGE.drainHold) / (1 - HINGE.drainHold)))
+          const pts = k < 1 ? placeTether(svgOut, a.from, out.edge, 1, 1, pin) : placeTether(svgOut, a.from, null, 0)
+          svgOut.style.setProperty('--drain', k.toFixed(4))
+          // Faint (the falling window is what to watch), fading as the last of it goes down.
+          Object.assign(fxLassoOut, { pts, s: pts ? 0.4 * (1 - 0.6 * k) : 0, from: k })
         }
       }
       // Coming in: swung in on its dot (the anchor), the line catching it on the way.
@@ -1097,14 +1173,16 @@ export function Stage(props: Props) {
         <TerminalLayer
           key={i}
           ref={refs[i]}
-          sessionId={layers[i]}
+          // Never the same session in both layers (they're transparent, so both would show, a line
+          // or so apart): the back one lets go of it.
+          sessionId={i === back && layers[i] === layers[front] ? null : layers[i]}
           interactive={layers[i] === activeId}
           theme={props.theme}
           fontFamily={props.fontFamily}
           scrollback={props.scrollback}
           inputBlockedUntil={props.inputBlockedUntil}
           onFocusTerminal={props.onFocusTerminal}
-          className={i === front ? 'is-front' : i === back && layers[i] ? 'is-back' : 'is-idle'}
+          className={i === front ? 'is-front' : i === back && layers[i] && layers[i] !== layers[front] ? 'is-back' : 'is-idle'}
         />
       ))}
       {/* Hinged flights (Hacker): the tile's thickness and its motion smear, [in, in, out, out]. */}
@@ -1164,7 +1242,8 @@ export function Stage(props: Props) {
         </g>
       </svg>
       <svg className="slot-connector is-out" ref={connectorOutRef} aria-hidden>
-        <path />
+        <path pathLength={1} />
+        <circle className="tether-shock" r="7" />
         <circle className="tether-halo" r="11" />
         <circle className="tether-dot" r="7" />
       </svg>

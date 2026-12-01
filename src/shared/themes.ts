@@ -272,8 +272,11 @@ export const BUILT_IN_THEMES: Theme[] = [
 
 ]
 
-/** Quick replies that shipped as defaults before; a saved list still equal to this is upgraded. */
-export const LEGACY_DEFAULT_PILLS = ['continue', 'yes', 'run the tests', 'do deep research on ']
+/** Quick replies that shipped as defaults before; a saved list still equal to one of these is upgraded. */
+export const LEGACY_DEFAULT_PILLS = [
+  ['continue', 'yes', 'run the tests', 'do deep research on '],
+  ['Continue', 'Commit & push']
+]
 
 export const DEFAULT_SETTINGS: Settings = {
   advanceMode: 'priority',
@@ -281,9 +284,11 @@ export const DEFAULT_SETTINGS: Settings = {
   sendOffMs: 1000,
   snapToHigher: false,
   grabApprovals: true,
+  autoApprove: false,
+  rcButton: false,
   standalone: false,
   bubbleClick: 'load',
-  pills: ['Continue', 'Commit & push'],
+  pills: ['Continue', 'Commit & push', 'critically review your work'],
   themeId: 'matrix',
   scrollback: 1500,
   miniHeight: 120,

@@ -428,6 +428,20 @@ textarea:focus {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
+/* Auto-approve toggle: quiet when off, lit in the accent when on. */
+.header-action.is-auto-approve {
+  height: 22px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+
+.header-action.is-auto-approve.is-on {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
 
 
 .warning {
@@ -479,6 +493,16 @@ textarea:focus {
   gap: 12px;
   height: var(--bb-h);
   padding: 0 var(--gutter) var(--gutter);
+}
+
+.bb-slot {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
+.bb-slot > .bb-card {
+  flex: 1;
 }
 
 .bb-card {
@@ -620,7 +644,8 @@ textarea:focus {
   gap: 10px;
   height: 28px;
   margin: 0 6px;
-  padding: 0 8px;
+  /* The right side is kept clear for the delete ✕, so the text ends before it. */
+  padding: 0 28px 0 8px;
   border-radius: 7px;
   color: color-mix(in srgb, var(--text) 86%, transparent);
   font-size: 12.5px;
@@ -1796,12 +1821,52 @@ textarea.json {
   }
 }
 
-/* Let go: the line whips back, flickering. */
-.slot-connector.is-snapped > path:first-of-type {
-  stroke: color-mix(in srgb, var(--c) 40%, #ffffff);
-  stroke-width: 2;
-  stroke-dasharray: 6 4;
-  filter: drop-shadow(0 0 6px var(--c));
+/* Let go: the overlay takes the line (it derezzes and is sucked down after the window) and the
+   dot glitches out: a few frames of stutter with a red/cyan split, a flare, then gone. */
+/* Let go (Stage, .is-draining, --drain 0→1): the line drains into the pit after the window, from
+   the dot end, dimming as it goes; the dot lets off a faint shockwave and goes out as the line
+   leaves it. Kept quiet: the falling window is what to watch. */
+.slot-connector.is-draining > path:first-of-type {
+  stroke-dasharray: 1 1;
+  stroke-dashoffset: calc(-1 * var(--drain, 0));
+  opacity: calc(0.6 - 0.3 * var(--drain, 0));
+}
+
+.slot-connector.is-draining .tether-shock {
+  animation: tether-shock-faint 480ms ease-out both;
+}
+
+@keyframes tether-shock-faint {
+  0% {
+    opacity: 0.35;
+    transform: scale(0.6);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(3);
+  }
+}
+
+.slot-connector.is-draining .tether-dot,
+.slot-connector.is-draining .tether-halo {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: tether-drain-dot 520ms ease-in forwards;
+}
+
+@keyframes tether-drain-dot {
+  0% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+  30% {
+    opacity: 0.8;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.3);
+  }
 }
 
 /* Filled afterimages of the window body: the swing's motion blur. */
@@ -2034,6 +2099,37 @@ textarea.json {
   text-shadow: 0 0 6px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
+/* The "/rc *" button (Settings → Remote Control button), between the name and the collapse arrow. */
+.rc-all {
+  flex: none;
+  margin-left: auto;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-dim, var(--text));
+  font: 600 11.5px var(--font-mono, 'JetBrains Mono', monospace);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  transition: color 120ms, border-color 120ms, background 120ms;
+}
+
+.rc-all:hover {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
+.rc-all.is-sent {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.rc-all + .drawer-toggle {
+  margin-left: 6px;
+}
+
 /* ------------------------------------------------------------------ drawer */
 
 .drawer-toggle {
@@ -2152,6 +2248,11 @@ textarea.json {
 
 .slot-connector.is-out {
   z-index: 14;
+}
+
+/* Hacker: the thrown window's line stays on top too (over the sidebar its dot sits in), like the other. */
+.is-hinging .slot-connector.is-out {
+  z-index: 30;
 }
 
 .flight-plate.is-out {
@@ -4562,4 +4663,72 @@ textarea.json {
 .dbg-hide-stage .dbg-hide-btn {
   opacity: 1;
   background: rgba(255, 255, 255, 0.08);
+}
+
+/* Flashlight (hold fn, or tap ⌃⌥ to toggle): the big terminal's inside dims except a band of light at the mouse, a line
+   or two of a terminal tall and most of one wide, for pointing at something. The dimming is one
+   layer masked by two gradients (dark above/below the band, dark past its ends), so the band
+   fades out softly on all four sides, longest at the ends. Above everything, never catches the
+   mouse. */
+.flashlight {
+  --fl-w: clamp(660px, 80vw, 1440px);
+  /* Clear height, and how far the light fades out above/below it and past its ends. */
+  --fl-h: 50px;
+  --fl-fy: 38px;
+  --fl-fx: 170px;
+  --fl-top: calc(var(--fl-y, 50%) - var(--fl-h) / 2);
+  --fl-bot: calc(var(--fl-y, 50%) + var(--fl-h) / 2);
+  --fl-left: calc(var(--fl-x, 50%) - var(--fl-w) / 2 + var(--fl-fx));
+  --fl-right: calc(var(--fl-x, 50%) + var(--fl-w) / 2 - var(--fl-fx));
+  /* Placed over the inside of the big terminal's border by Flashlight.tsx; clipped to it. */
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  z-index: 10000;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms ease-out;
+}
+
+.flashlight-dim {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.78);
+  /* Each fade eased (extra stops), not a straight ramp, so neither edge reads as a line. */
+  mask-image:
+    linear-gradient(
+      to bottom,
+      #000 calc(var(--fl-top) - var(--fl-fy)),
+      rgba(0, 0, 0, 0.82) calc(var(--fl-top) - var(--fl-fy) * 0.7),
+      rgba(0, 0, 0, 0.4) calc(var(--fl-top) - var(--fl-fy) * 0.4),
+      rgba(0, 0, 0, 0.1) calc(var(--fl-top) - var(--fl-fy) * 0.15),
+      transparent var(--fl-top),
+      transparent var(--fl-bot),
+      rgba(0, 0, 0, 0.1) calc(var(--fl-bot) + var(--fl-fy) * 0.15),
+      rgba(0, 0, 0, 0.4) calc(var(--fl-bot) + var(--fl-fy) * 0.4),
+      rgba(0, 0, 0, 0.82) calc(var(--fl-bot) + var(--fl-fy) * 0.7),
+      #000 calc(var(--fl-bot) + var(--fl-fy))
+    ),
+    linear-gradient(
+      to right,
+      #000 calc(var(--fl-left) - var(--fl-fx)),
+      rgba(0, 0, 0, 0.82) calc(var(--fl-left) - var(--fl-fx) * 0.7),
+      rgba(0, 0, 0, 0.4) calc(var(--fl-left) - var(--fl-fx) * 0.4),
+      rgba(0, 0, 0, 0.1) calc(var(--fl-left) - var(--fl-fx) * 0.15),
+      transparent var(--fl-left),
+      transparent var(--fl-right),
+      rgba(0, 0, 0, 0.1) calc(var(--fl-right) + var(--fl-fx) * 0.15),
+      rgba(0, 0, 0, 0.4) calc(var(--fl-right) + var(--fl-fx) * 0.4),
+      rgba(0, 0, 0, 0.82) calc(var(--fl-right) + var(--fl-fx) * 0.7),
+      #000 calc(var(--fl-right) + var(--fl-fx))
+    );
+}
+
+.flashlight.is-on {
+  opacity: 1;
+  transition-duration: 100ms;
 }

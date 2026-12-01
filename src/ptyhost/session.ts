@@ -162,6 +162,14 @@ export class HostSession {
     return { cols: m.cols, rows: m.rows, cells: encodeCells(m.cells), takenAt: Date.now() }
   }
 
+  /** The visible screen as plain text, one string per row. */
+  screenLines(): string[] {
+    const buf = this.term.buffer.active
+    const out: string[] = []
+    for (let y = 0; y < this.term.rows; y++) out.push(buf.getLine(buf.viewportY + y)?.translateToString(true) ?? '')
+    return out
+  }
+
   loadHistory(lines: number) {
     return replayHistory(this.history.read(), this.term.cols, this.term.rows, lines)
   }

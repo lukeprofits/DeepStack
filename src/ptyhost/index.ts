@@ -124,6 +124,9 @@ function onControl(msg: HostControl): void {
       emit({ t: 'snapshot', reqId: msg.reqId, id: msg.id, snapshot })
       break
     }
+    case 'screen':
+      emit({ t: 'screen', reqId: msg.reqId, id: msg.id, lines: s ? s.screenLines() : null })
+      break
   }
 }
 

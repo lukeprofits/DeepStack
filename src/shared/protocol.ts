@@ -40,6 +40,8 @@ export type HostControl =
   | { t: 'attach'; reqId: number; id: string; scrollback: number }
   | { t: 'history'; reqId: number; id: string; lines: number }
   | { t: 'snapshot'; reqId: number; id: string }
+  /** The visible screen as plain text lines (auto-approve reads the prompt from it). */
+  | { t: 'screen'; reqId: number; id: string }
 
 /** pty host -> server */
 export type HostEvent =
@@ -53,6 +55,7 @@ export type HostEvent =
   | { t: 'attached'; reqId: number; id: string; seq: number; ansi: string; live: boolean }
   | { t: 'history'; reqId: number; id: string; seq: number; ansi: string; lines: number; complete: boolean }
   | { t: 'snapshot'; reqId: number; id: string; snapshot: Snapshot | null }
+  | { t: 'screen'; reqId: number; id: string; lines: string[] | null }
   | { t: 'error'; id?: string; message: string }
 
 /** Persisted last-known screen, used to draw dormant/errored minis. */

@@ -12,7 +12,7 @@
  *    the HACKING banner sits above it)
  */
 
-import { fxBurst, fxLasso } from '../lib/fxField'
+import { fxBurst, fxLasso, fxLassoOut, type Lasso } from '../lib/fxField'
 import { stageRect as cachedStageRect } from '../lib/stageRect'
 
 export interface Overlay {
@@ -259,13 +259,15 @@ export function startOverlay(canvas: HTMLCanvasElement, opts: Opts): Overlay {
   }
 
   /**
-   * Energy along the lasso while it catches the incoming window (lib/fxField fxLasso, written by
-   * Stage): wisps stream down the line from the dot into the window, each writhing off it with its
-   * own wobble and trailing a short, fading tail, added like light.
+   * Energy along a tether (lib/fxField, written by Stage): the incoming window's lasso while it
+   * catches (fxLasso), and the thrown window's line as it lets go and drains into the pit
+   * (fxLassoOut, a little faster, and faint). Wisps stream down the line from the dot into the window, each writhing
+   * off it with its own wobble and trailing a short, fading tail, added like light; a drained line
+   * (from) only carries them on what's left.
    */
   const LASSO = { wisps: 60, speed: [0.7, 1.5], wobble: 12, tail: 6 }
   type LassoWisp = { u: number; v: number; ph: number; amp: number; w: number; tail: [number, number][] }
-  let lassoWisps: LassoWisp[] = []
+  const lassoWisps = new Map<Lasso, LassoWisp[]>()
   const newLassoWisp = (u = 0): LassoWisp => ({
     u,
     v: LASSO.speed[0] + Math.random() * (LASSO.speed[1] - LASSO.speed[0]),
@@ -274,13 +276,15 @@ export function startOverlay(canvas: HTMLCanvasElement, opts: Opts): Overlay {
     w: 0.6 + Math.random() * 1.6,
     tail: []
   })
-  function drawLasso(now: number, dt: number): void {
-    const pts = fxLasso.pts
-    if (!pts || fxLasso.s <= 0.01 || pts.length < 2) {
-      if (lassoWisps.length) lassoWisps = []
+  function drawLasso(now: number, dt: number, lasso: Lasso, speed = 1): void {
+    const pts = lasso.pts
+    if (!pts || lasso.s <= 0.01 || pts.length < 2) {
+      lassoWisps.delete(lasso)
       return
     }
-    if (!lassoWisps.length) lassoWisps = Array.from({ length: LASSO.wisps }, () => newLassoWisp(Math.random()))
+    const from = Math.min(0.98, lasso.from)
+    let wisps = lassoWisps.get(lasso)
+    if (!wisps) lassoWisps.set(lasso, (wisps = Array.from({ length: LASSO.wisps }, () => newLassoWisp(Math.random()))))
     // Lengths along the line, so the wisps move at an even speed round the elbow.
     const seg: number[] = []
     let total = 0
@@ -306,22 +310,23 @@ export function startOverlay(canvas: HTMLCanvasElement, opts: Opts): Overlay {
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
     // As many as the line has room for: a short line with all of them would stack into a white knot.
-    const n = Math.min(lassoWisps.length, Math.round(total / 9))
+    const n = Math.min(wisps.length, Math.round((total * (1 - from)) / 9))
     for (let i = 0; i < n; i++) {
-      const p = lassoWisps[i]
-      p.u += (dt * p.v * 280) / total
-      if (p.u >= 1) {
-        lassoWisps[i] = newLassoWisp()
+      const p = wisps[i]
+      p.u += (dt * p.v * speed * 280) / total
+      if (p.u >= 1 || p.u < from) {
+        // Off the end, or on a part that's drained away: start again at the line's (new) start.
+        wisps[i] = newLassoWisp(p.u >= 1 ? from : from + Math.random() * (1 - from))
         continue
       }
       const [x, y, nx, ny] = at(p.u)
-      // Writhing off the line, most in the middle, pinned at the dot and the window.
-      const env = Math.sin(Math.PI * p.u)
+      // Writhing off the line, most in the middle, pinned at the dot (or where it's drained to) and the window.
+      const env = Math.sin((Math.PI * (p.u - from)) / (1 - from))
       const off = p.amp * env * (Math.sin(p.u * 13 + t * 7 + p.ph) * 0.7 + Math.sin(p.u * 31 - t * 11 + p.ph * 2) * 0.3)
       p.tail.unshift([x + nx * off, y + ny * off])
       if (p.tail.length > LASSO.tail) p.tail.length = LASSO.tail
       if (p.tail.length < 2) continue
-      const a = fxLasso.s * (0.35 + 0.65 * env)
+      const a = Math.min(1, lasso.s) * (0.35 + 0.65 * env)
       // A green glow round a lighter core (green, not white, even where they cross).
       for (const [lw, al, lift] of [[p.w * 4, 0.08, 0], [p.w, 0.4, 50]] as const) {
         ctx.strokeStyle = `rgba(${Math.min(255, ar + lift)},${ag},${Math.min(255, ab + lift)},${(al * a).toFixed(3)})`
@@ -574,14 +579,14 @@ export function startOverlay(canvas: HTMLCanvasElement, opts: Opts): Overlay {
     ctx.restore()
   }
 
-  /** The thrown window's burst (fx/matrix.ts drawBurst) spilling a faint green light over the app, ~180ms. */
+  /** The thrown window's burst (fx/matrix.ts drawBurst) spilling a barely-there light over the app, ~120ms. */
   function drawBurstSpill(now: number): void {
-    const k = (now - fxBurst.at) / 180
+    const k = (now - fxBurst.at) / 120
     if (!fxBurst.at || k < 0 || k >= 1) return
     const [ar, ag, ab] = accent
     const r = Math.max(W, H) * 0.7
     const g = ctx.createRadialGradient(fxBurst.x, fxBurst.y, 0, fxBurst.x, fxBurst.y, r)
-    g.addColorStop(0, `rgba(${ar},${ag},${ab},${(0.08 * Math.pow(1 - k, 2)).toFixed(3)})`)
+    g.addColorStop(0, `rgba(${ar},${ag},${ab},${(0.025 * Math.pow(1 - k, 2)).toFixed(3)})`)
     g.addColorStop(1, `rgba(${ar},${ag},${ab},0)`)
     ctx.globalCompositeOperation = 'lighter'
     ctx.fillStyle = g
@@ -606,6 +611,7 @@ export function startOverlay(canvas: HTMLCanvasElement, opts: Opts): Overlay {
       drops.length > 0 ||
       (nextShower > 0 && now >= nextShower - 50) ||
       fxLasso.s > 0.01 ||
+      fxLassoOut.s > 0.01 ||
       (fxBurst.at > 0 && now - fxBurst.at < 200) ||
       !!document.querySelector('.slot.is-thinking')
     if (!busy && !drewLast) return
@@ -633,7 +639,10 @@ export function startOverlay(canvas: HTMLCanvasElement, opts: Opts): Overlay {
     drawSparks(dt)
     ctx.restore()
     if (!document.querySelector('.stage.is-switching')) drawComets(now)
-    else if (!reduced) drawLasso(now, dt)
+    else if (!reduced) {
+      drawLasso(now, dt, fxLasso)
+      drawLasso(now, dt, fxLassoOut, 1.2)
+    }
     drawBurstSpill(now)
     if (!warming && !booting) drawShower(now, dt)
 

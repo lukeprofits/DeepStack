@@ -75,6 +75,13 @@ export interface Settings {
    * you've paused typing); answer it and you're taken to the next one, then back where you were.
    */
   grabApprovals: boolean
+  /**
+   * Plain yes/no permission prompts answer themselves (the "don't ask again" yes when offered),
+   * so they never pull you away. Questions with their own answers or a text field are left alone.
+   */
+  autoApprove: boolean
+  /** Show the sidebar's "/rc *" button (resume every stacked session and run /rc in each). */
+  rcButton: boolean
   /** Open in its own window (Electron) instead of a browser tab. */
   standalone: boolean
   bubbleClick: 'load' | 'send'
@@ -181,6 +188,8 @@ export type Intent =
   | { t: 'rename'; id: string; name: string }
   /** Rename from the header: Claude sessions get it as `/rename`, so Claude owns the name. */
   | { t: 'retitle'; id: string; name: string }
+  /** Resume every stacked (not parked) Claude session and run /rc in each, for Remote Control. */
+  | { t: 'remoteControlAll' }
   | { t: 'setColor'; id: string; color: string }
   | { t: 'setResumeOverride'; id: string; command: string }
   | { t: 'enqueue'; id: string; text: string }

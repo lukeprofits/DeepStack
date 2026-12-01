@@ -7,39 +7,18 @@ import { liftCurtain, whenFramesSteady } from '../lib/curtain'
 /**
  * The typing rip: bands of the element slid sideways. Band offsets at full scale (1200 px): the
  * noise only lands in slots 6-19, mostly 11-13, so the middle stays put, small 25-60px slips sit
- * around it, and the rarer outer slots (6, 17, 18, 19) throw a band ~400-600px.
- * Between the tears, a turbulent warp: wide, low waves (mostly sideways, a little vertical). Only
- * the bands that stay put warp; a torn band slides the clean image, so its edges stay hard.
+ * around it, and the rarer outer slots (6, 17, 18, 19) throw a band ~400-600px. The noise has no
+ * horizontal frequency, so every band is exactly level: straight, hard edges.
  */
 const RIP_TABLE = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.033, 0.533, 0.454, 0.5, 0.525, 0.5, 0.5, 0.5, 0.479, 0.5, 0.55, 0.1, 0.85, 1, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
-/** 1 for the slots that stay put, 0 for those that tear. */
-const RIP_STILL = RIP_TABLE.map((v) => (v === 0.5 ? 1 : 0))
-/** The warp between the tears: off for now (it was the costly part of typing). Off, it's left out of the filter entirely. */
-const RIP_WARP = false
 const ripFilter = (id: string, x: string, width: string) => (
   <filter id={id} x={x} y="0" width={width} height="100%" colorInterpolationFilters="sRGB">
-    <feTurbulence id={`${id}-noise`} type="fractalNoise" baseFrequency="0.00008 0.011" numOctaves="1" seed="1" result="n" />
+    <feTurbulence id={`${id}-noise`} type="fractalNoise" baseFrequency="0 0.011" numOctaves="1" seed="1" result="n" />
     <feComponentTransfer in="n" result="steps">
       <feFuncR type="discrete" tableValues={RIP_TABLE.join(' ')} />
       <feFuncG type="linear" slope="0" intercept="0.5" />
     </feComponentTransfer>
-    {RIP_WARP && (
-      <>
-        {/* Which bands stay (1) or tear (0), in red and green: the noise's red copied over, then the same slots. */}
-        <feColorMatrix in="n" type="matrix" values="1 0 0 0 0  1 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="nr" />
-        <feComponentTransfer in="nr" result="still">
-          <feFuncR type="discrete" tableValues={RIP_STILL.join(' ')} />
-          <feFuncG type="discrete" tableValues={RIP_STILL.join(' ')} />
-        </feComponentTransfer>
-        <feTurbulence id={`${id}-warp-noise`} type="fractalNoise" baseFrequency="0.005 0.035" numOctaves="1" seed="2" result="w" />
-        {/* Vertical push cut to 30%, alpha forced opaque so the map reads straight. */}
-        <feColorMatrix in="w" type="matrix" values="1 0 0 0 0  0 0.3 0 0 0.35  0 0 0 0 0  0 0 0 0 1" result="wn" />
-        {/* The warp map flattened to "no push" (0.5) on the torn bands: wn*still + 0.5*(1 - still) (alpha stays 1). */}
-        <feComposite in="wn" in2="still" operator="arithmetic" k1="1" k2="0" k3="-0.5" k4="0.5" result="wm" />
-        <feDisplacementMap id={`${id}-warp`} in="SourceGraphic" in2="wm" scale="0" xChannelSelector="R" yChannelSelector="G" result="warped" />
-      </>
-    )}
-    <feDisplacementMap id={`${id}-map`} in={RIP_WARP ? 'warped' : 'SourceGraphic'} in2="steps" scale="0" xChannelSelector="R" yChannelSelector="G" />
+    <feDisplacementMap id={`${id}-map`} in="SourceGraphic" in2="steps" scale="0" xChannelSelector="R" yChannelSelector="G" />
   </filter>
 )
 
@@ -143,7 +122,7 @@ export function FxLayer({ theme, intensity, hackBanner, hackTexts, typingGlitch 
           <feBlend in="ro" in2="gbo" mode="screen" />
         </filter>
         <filter id="fx-thumb-rip" x="-25%" y="0" width="150%" height="100%" colorInterpolationFilters="sRGB">
-          <feTurbulence id="fx-thumb-rip-noise" type="fractalNoise" baseFrequency="0.00008 0.012" numOctaves="1" seed="1" result="n" />
+          <feTurbulence id="fx-thumb-rip-noise" type="fractalNoise" baseFrequency="0 0.012" numOctaves="1" seed="1" result="n" />
           <feComponentTransfer in="n" result="steps">
             <feFuncR type="discrete" tableValues="0.5 0.5 0.5 0.1 0.5 0.5 0.9 0.5 0.5 0.5" />
             <feFuncG type="linear" slope="0" intercept="0.5" />

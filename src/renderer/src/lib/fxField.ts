@@ -30,5 +30,12 @@ export const fxPit: Field = { x0: 0, y0: 0, x1: 0, y1: 0, s: 0 }
  */
 export const fxBurst: { x: number; y: number; r: number; corners: [number, number][]; color: string; at: number } = { x: 0, y: 0, r: 0, corners: [], color: '', at: 0 }
 
-/** The incoming window's lasso while it catches (Hacker): its line, dot first, and the energy's strength. */
-export const fxLasso: { pts: [number, number][] | null; s: number } = { pts: null, s: 0 }
+/**
+ * A tether's energy (Hacker): its line, dot first; the energy's strength; from: how much of the
+ * line (from the dot end) has drained away, so the energy runs only on what's left.
+ */
+export type Lasso = { pts: [number, number][] | null; s: number; from: number }
+/** The incoming window's lasso while it catches. */
+export const fxLasso: Lasso = { pts: null, s: 0, from: 0 }
+/** The thrown window's line once it lets go: the energy surges down it and it drains into the pit after the window. */
+export const fxLassoOut: Lasso = { pts: null, s: 0, from: 0 }

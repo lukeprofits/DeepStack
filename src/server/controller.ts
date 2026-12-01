@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { pickApproval } from './autoApprove'
 import { isEligible, nextSession } from '../shared/advance'
 import { feedLine, isSlashCommand } from './typedLine'
 import { pickColor } from '../shared/palette'
@@ -59,6 +60,8 @@ const RENAME_QUIET_MS = 3000
 const SLASH_GRACE_MS = 2500
 /** An approval only pulls you away once you've stopped typing (or switching) for this long. */
 const APPROVAL_QUIET_MS = 2500
+/** Auto-approve: when to read a new prompt's screen (ms after it appears); later reads if the menu wasn't drawn yet. */
+const AUTO_APPROVE_READS = [250, 700, 1500]
 const SNAPSHOT_EVERY_MS = 60_000
 /** How often a session waiting on its background task is re-checked (in case Claude doesn't resume). */
 const BACKGROUND_RECHECK_MS = 15_000
@@ -75,7 +78,7 @@ function sameProgram(a: Program | undefined, b: Program | undefined): boolean {
 
 /** Untouched old defaults move to the current ones; anything the user customised is kept. */
 function upgradeSettings(s: Settings): Settings {
-  if (JSON.stringify(s.pills) === JSON.stringify(LEGACY_DEFAULT_PILLS)) return { ...s, pills: [...DEFAULT_SETTINGS.pills] }
+  if (LEGACY_DEFAULT_PILLS.some((old) => JSON.stringify(s.pills) === JSON.stringify(old))) return { ...s, pills: [...DEFAULT_SETTINGS.pills] }
   return s
 }
 
@@ -92,6 +95,8 @@ export class Controller {
   private pendingRenames = new Map<string, string>()
   /** When we last typed /rename into each session. */
   private renamedAt = new Map<string, number>()
+  /** Sessions waiting to be sent /rc (the sidebar's "/rc *"), once Claude is idle. */
+  private pendingRc = new Set<string>()
   /** What the human is typing into each session, and when they last submitted a slash command. */
   private typed = new Map<string, string>()
   private slashAt = new Map<string, number>()
@@ -100,6 +105,9 @@ export class Controller {
   private snapshotReq = 0
   private snapshotWaiters = new Map<number, (s: Snapshot | null) => void>()
   private snapshotTimer: NodeJS.Timeout | null = null
+  private screenWaiters = new Map<number, (l: string[] | null) => void>()
+  /** Auto-approve: sessions whose prompt is being read or was just answered (not grabbed meanwhile). */
+  private autoReading = new Set<string>()
   private shuttingDown = false
   private sendOffTimer: NodeJS.Timeout | null = null
   /**
@@ -293,6 +301,7 @@ export class Controller {
       dirty = persist = true
     }
     const renamed = this.flushRename(id, res.rt.phase)
+    this.flushRc(id, res.rt.phase, renamed ? RENAME_GAP_MS : 0)
     if (READY_FOR_TEXT.includes(res.rt.phase)) this.flushPending(id, renamed ? RENAME_GAP_MS : 0)
     // Claude flashes busy while it runs our /rename; that's not a prompt being sent.
     const renaming = Date.now() - (this.renamedAt.get(id) ?? 0) < RENAME_QUIET_MS
@@ -311,7 +320,14 @@ export class Controller {
     this.maybeSnap(id, before.phase, res.rt.phase)
     const raised = res.rt.phase === 'attention' && before.phase !== 'attention'
     const cleared = before.phase === 'attention' && res.rt.phase !== 'attention'
-    if (cleared) this.dismissed.delete(id)
+    if (cleared) {
+      this.dismissed.delete(id)
+      this.autoReading.delete(id)
+    }
+    // A fresh permission prompt is read even if the session still looks like it's waiting on the
+    // last one (autoReading keeps it to one read at a time).
+    const asked = ev.k === 'hook' && (ev.name === 'PermissionRequest' || ev.name === 'Notification') && res.rt.phase === 'attention'
+    if ((raised || asked) && this.state.settings.autoApprove) this.autoApprove(id)
     if (raised || (cleared && id === this.state.activeId)) this.checkApprovals()
     if (dirty && ev.k !== 'input') this.changed(persist)
   }
@@ -355,7 +371,7 @@ export class Controller {
   private approvals(): string[] {
     const st = this.state
     return st.sessions
-      .filter((s) => !s.inactive && s.id !== st.activeId && st.runtime[s.id]?.phase === 'attention' && !this.dismissed.has(s.id))
+      .filter((s) => !s.inactive && s.id !== st.activeId && st.runtime[s.id]?.phase === 'attention' && !this.dismissed.has(s.id) && !this.autoReading.has(s.id))
       .sort((a, b) => (st.runtime[a.id]?.attentionAt ?? 0) - (st.runtime[b.id]?.attentionAt ?? 0))
       .map((s) => s.id)
   }
@@ -523,6 +539,12 @@ export class Controller {
         w?.(ev.snapshot)
         break
       }
+      case 'screen': {
+        const w = this.screenWaiters.get(ev.reqId)
+        this.screenWaiters.delete(ev.reqId)
+        w?.(ev.lines)
+        break
+      }
       case 'error':
         console.error('pty host error', ev.id ?? '', ev.message)
         if (ev.id) {
@@ -594,6 +616,41 @@ export class Controller {
     this.pendingRenames.delete(id)
     setTimeout(() => this.sendRename(id, name), INPUT_READY_MS)
     return true
+  }
+
+  /**
+   * "/rc *": wake every stacked Claude session (without switching to it) and run /rc in each once
+   * it's idle. Parked sessions and plain shells are left alone.
+   */
+  private remoteControlAll(): void {
+    for (const s of this.state.sessions) {
+      if (s.inactive || s.program?.kind !== 'claude') continue
+      this.pendingRc.add(s.id)
+      this.ensureSpawned(s.id)
+      this.flushRc(s.id, this.rt(s.id).phase, 0)
+    }
+  }
+
+  /**
+   * Send a waiting /rc. Only at idle: never into a running turn, and never at a permission prompt
+   * (typed text there picks options). Skipped if you've half-typed something (it'd be glued on).
+   */
+  private flushRc(id: string, phase: string, extraDelay: number): void {
+    if (!this.pendingRc.has(id)) return
+    const s = this.session(id)
+    if (!s || s.inactive || phase === 'shell' || phase === 'exited' || phase === 'error') {
+      this.pendingRc.delete(id)
+      return
+    }
+    if (phase !== 'idle') return
+    this.pendingRc.delete(id)
+    if ((this.typed.get(id) ?? '').trim()) return
+    setTimeout(() => {
+      if (this.rt(id).phase !== 'idle' || (this.typed.get(id) ?? '').trim()) return
+      // Counted like our /rename: its busy flash isn't a prompt being sent.
+      this.renamedAt.set(id, Date.now())
+      this.writeText(id, '/rc', true, false)
+    }, INPUT_READY_MS + extraDelay)
   }
 
   private retitle(id: string, raw: string): void {
@@ -684,6 +741,50 @@ export class Controller {
   }
 
   // ---------------------------------------------------------------- snapshots
+
+  private requestScreen(id: string): Promise<string[] | null> {
+    return new Promise((resolve) => {
+      const reqId = ++this.snapshotReq
+      this.screenWaiters.set(reqId, resolve)
+      this.deps.host({ t: 'screen', reqId, id })
+      setTimeout(() => {
+        if (this.screenWaiters.delete(reqId)) resolve(null)
+      }, 2000)
+    })
+  }
+
+  /**
+   * Auto-approve (setting): a session just started waiting on you. Read its prompt (after the
+   * menu has drawn, and again a little later if it hadn't) and, if it's a plain yes/no
+   * permission, press the yes. Meanwhile it isn't grabbed; if it isn't one, it's handed back to
+   * the approval run as usual.
+   */
+  private autoApprove(id: string): void {
+    if (this.autoReading.has(id)) return
+    this.autoReading.add(id)
+    const giveUp = () => {
+      this.autoReading.delete(id)
+      this.checkApprovals()
+      this.changed(false)
+    }
+    const attempt = (k: number) => {
+      setTimeout(async () => {
+        if (!this.state.settings.autoApprove || this.rt(id).phase !== 'attention') return giveUp()
+        const key = pickApproval((await this.requestScreen(id)) ?? [])
+        if (this.rt(id).phase !== 'attention') return giveUp()
+        if (!key) return k < AUTO_APPROVE_READS.length - 1 ? attempt(k + 1) : giveUp()
+        this.deps.host({ t: 'write', id, data: key })
+        // Counts as answering it, so the session leaves "waiting" when Claude carries on (else it
+        // stays flagged, and the next prompt in the same turn is never seen as new).
+        this.status(id, { k: 'input' })
+        // Stays out of the run until the prompt has gone (or clearly didn't take).
+        setTimeout(() => {
+          if (this.autoReading.has(id)) giveUp()
+        }, 3000)
+      }, AUTO_APPROVE_READS[k])
+    }
+    attempt(0)
+  }
 
   private requestSnapshot(id: string): Promise<Snapshot | null> {
     return new Promise((resolve) => {
@@ -816,6 +917,10 @@ export class Controller {
         this.retitle(i.id, i.name)
         this.changed()
         return
+      case 'remoteControlAll':
+        this.remoteControlAll()
+        this.changed()
+        return
       case 'setColor': {
         const s = this.session(i.id)
         if (s) s.color = i.color
@@ -874,10 +979,14 @@ export class Controller {
         this.changed(false)
         if (!i.hold) this.checkApprovals()
         return
-      case 'setSettings':
+      case 'setSettings': {
+        const autoOn = !!i.settings.autoApprove && !st.settings.autoApprove
         st.settings = { ...st.settings, ...i.settings }
+        // Turned on: answer the prompts already waiting too.
+        if (autoOn) for (const s of st.sessions) if (!s.inactive && this.rt(s.id).phase === 'attention') this.autoApprove(s.id)
         this.changed()
         return
+      }
       case 'saveTheme': {
         const idx = st.customThemes.findIndex((t) => t.id === i.theme.id)
         const theme = { ...i.theme, builtIn: false }

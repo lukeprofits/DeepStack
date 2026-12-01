@@ -21,6 +21,7 @@ import type { AppState, SessionConfig, SessionRuntime, Theme } from '../../../sh
 import { sessionColor } from '../lib/theme'
 import { displayName, stackPosition } from '../lib/session'
 import { stack } from '../lib/port'
+import { activateFromClick } from '../lib/clickSwitch'
 import { attachBounce } from '../lib/overscroll'
 import { glitchThumb } from '../lib/thumbGlitch'
 import { CloseArm } from './controls'
@@ -117,7 +118,7 @@ function Slot({ s, rt, theme, big, landing, dropBefore, dropAfter, arrived, onRe
         transform: CSS.Transform.toString(transform),
         transition
       }}
-      onClick={() => void stack.intent({ t: 'activate', id: s.id })}
+      onClick={() => activateFromClick(s.id, big)}
       onPointerEnter={(e) => glitchThumb(e.currentTarget)}
       title={displayName(s)}
     >
@@ -315,6 +316,28 @@ function movedOrder(sessions: SessionConfig[], id: string, inactive: boolean, in
 
 const orderKey = (list: SessionConfig[]) => list.map((s) => `${s.id}${s.inactive ? '-' : '+'}`).join(',')
 
+/** "/rc *": resume every stacked session and run /rc in each (Settings → Remote Control button). */
+function RcAllButton() {
+  const [sent, setSent] = useState(false)
+  useEffect(() => {
+    if (!sent) return
+    const t = setTimeout(() => setSent(false), 900)
+    return () => clearTimeout(t)
+  }, [sent])
+  return (
+    <button
+      className={`rc-all ${sent ? 'is-sent' : ''}`}
+      onClick={() => {
+        void stack.intent({ t: 'remoteControlAll' })
+        setSent(true)
+      }}
+      title="Resume every stacked session and run /rc in each (parked ones are left alone)"
+    >
+      /rc *
+    </button>
+  )
+}
+
 export function Sidebar({ state, theme, visual, collapsed, onToggle, onNew, onRequestClose }: Props) {
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }))
   // A drop shows its new order straight away, so the released card glides to where it's going
@@ -507,7 +530,7 @@ export function Sidebar({ state, theme, visual, collapsed, onToggle, onNew, onRe
                 <button
                   className={['rail-dot', `phase-${phase}`, s.id === visual.bigId ? 'is-active' : '', s.inactive ? 'is-inactive' : ''].join(' ')}
                   style={{ ['--c' as string]: sessionColor(theme, s.color) }}
-                  onClick={() => void stack.intent({ t: 'activate', id: s.id })}
+                  onClick={() => activateFromClick(s.id, s.id === visual.bigId)}
                   title={displayName(s)}
                   aria-label={displayName(s)}
                 >
@@ -531,6 +554,7 @@ export function Sidebar({ state, theme, visual, collapsed, onToggle, onNew, onRe
           <StackMark />
           <span className="stack-wordmark">DeepStack</span>
         </div>
+        {state.settings.rcButton && <RcAllButton />}
         <button className="drawer-toggle" onClick={onToggle} title="Collapse stack (⌃⇧B)" aria-label="Collapse stack">
           <Chevron dir="left" />
         </button>
