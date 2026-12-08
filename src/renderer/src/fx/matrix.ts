@@ -562,7 +562,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   }
   function drawPieces(now: number, lo: number, hi: number): void {
     // The pit's box while it's open (near pieces get pulled), once per pass.
-    const box = !reduced && pit > 0.05 && pitBox ? pitBox : null
+    const box = !reduced && pitPull > 0.05 && pitBox ? pitBox : null
     if (lo === DEPTH.near) pieceDt = Math.min(0.05, (now - (pieceLast || now)) / 1000)
     if (lo === DEPTH.near) pieceLast = now
     ctx.setTransform(1, 0, 0, 1, 0, 0)
@@ -947,32 +947,37 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     while (pulses.length < pulseTarget()) pulses.push(newPulse())
     if (pulses.length > pulseTarget()) pulses.length = pulseTarget()
     ctx.globalCompositeOperation = 'lighter'
-    for (let i = 0; i < pulses.length; i++) {
-      const p = pulses[i]
-      const t = traces[p.tr]
-      if (!t) continue
-      p.d += p.v * dt * (1 + 1.4 * excite)
-      if (p.d >= t.len) {
-        const end = t.pts[t.pts.length - 1]
-        flashes.push({ x: end.x, y: end.y, age: 0 })
-        pulses[i] = newPulse()
-        continue
-      }
-      const head = pointAt(t, p.d)
-      for (let k = 1; k <= 5; k++) {
-        const q = pointAt(t, Math.max(0, p.d - k * 9))
-        ctx.fillStyle = col(0.5 - k * 0.08)
-        ctx.beginPath()
-        ctx.arc(q.x, q.y, 1.4, 0, Math.PI * 2)
-        ctx.fill()
-      }
-      ctx.fillStyle = hot(0.95)
+    // Each tier (5 trail dots, the head, its halo) of every pulse gathered into one path, so it's
+    // 7 fills a frame rather than 7 per pulse.
+    const TAU = Math.PI * 2
+    for (let tier = 0; tier < 7; tier++) {
       ctx.beginPath()
-      ctx.arc(head.x, head.y, 1.8, 0, Math.PI * 2)
-      ctx.fill()
-      ctx.fillStyle = col(0.18)
-      ctx.beginPath()
-      ctx.arc(head.x, head.y, 5, 0, Math.PI * 2)
+      for (let i = 0; i < pulses.length; i++) {
+        const p = pulses[i]
+        const t = traces[p.tr]
+        if (!t) continue
+        if (tier === 0) {
+          p.d += p.v * dt * (1 + 1.4 * excite)
+          if (p.d >= t.len) {
+            const end = t.pts[t.pts.length - 1]
+            flashes.push({ x: end.x, y: end.y, age: 0 })
+            pulses[i] = newPulse()
+            p.d = -1
+          }
+        }
+        if (p.d < 0) continue
+        if (tier < 5) {
+          const q = pointAt(t, Math.max(0, p.d - (tier + 1) * 9))
+          ctx.moveTo(q.x + 1.4, q.y)
+          ctx.arc(q.x, q.y, 1.4, 0, TAU)
+        } else {
+          const head = pointAt(t, p.d)
+          const r = tier === 5 ? 1.8 : 5
+          ctx.moveTo(head.x + r, head.y)
+          ctx.arc(head.x, head.y, r, 0, TAU)
+        }
+      }
+      ctx.fillStyle = tier < 5 ? col(0.5 - (tier + 1) * 0.08) : tier === 5 ? hot(0.95) : col(0.18)
       ctx.fill()
     }
 
@@ -999,7 +1004,9 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     ctx.save()
     drawPit(now, dt)
     ctx.restore()
-    const holed = pit > 0 && pitPlacedBox()
+    // Always drawn on their own (the abyss is always open), so nothing about how they blend
+    // changes the moment it first appears; the hole is only cut once it's there.
+    const holed = true
     if (holed) {
       nearBuf ??= document.createElement('canvas')
       if (nearBuf.width !== canvas.width || nearBuf.height !== canvas.height) {
@@ -1023,7 +1030,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     drawText(now, dt)
     drawAtmosphere(now, dt)
     if (holed) {
-      cutHole(ctx)
+      if (pit > 0 && pitPlacedBox()) cutHole(ctx)
       ctx = mainCtx
       ctx.setTransform(1, 0, 0, 1, 0, 0)
       ctx.drawImage(nearBuf!, 0, 0)
@@ -1064,7 +1071,17 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   /** asp/skew: its own fixed stretch and lean, so no two look alike and none reads as a square. */
   type PitBoard = { sp: number; a: number; rho: number; z: number; spin: number; vs: number; tumble: number; vt: number; asp: number; skew: number }
   type PitSpeck = { a: number; rho: number; z: number; v: number; ch: string }
+  /** The pit's resting openness: always there. */
+  const PIT_REST = 1
+  /** How long the abyss takes to fade in once it's ready at startup (ms), and when it was ready. */
+  const PIT_FADE_IN = 1800
+  let pitReadyAt = 0
   let pit = 0
+  /**
+   * How hard the pit pulls the near boards and the 3D points (0..1): only while a switch or a burst
+   * is on. The pit itself is always open, but at rest they stay home (or they'd all drain away).
+   */
+  let pitPull = 0
   let pitOpenAt = 0
   let pitSprites: HTMLCanvasElement[] = []
   let pitBoards: PitBoard[] = []
@@ -1120,7 +1137,16 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     const keep = dpr
     dpr = pitDpr()
     try {
-      pitSprites.push(makePiece(rand, 0.6 + rand() * 0.4, PIT_SHAPES))
+      // Washed green (over its own shapes only): small and far down, the board's pale speckle
+      // otherwise reads as white flecks spinning round the throat.
+      const spr = makePiece(rand, 0.6 + rand() * 0.4, PIT_SHAPES)
+      const g = spr.getContext('2d')!
+      g.setTransform(1, 0, 0, 1, 0, 0)
+      g.globalCompositeOperation = 'source-atop'
+      g.fillStyle = `rgba(${Math.round(ar * 0.35)},${Math.round(ag * 0.75)},${Math.round(ab * 0.45)},0.7)`
+      g.fillRect(0, 0, spr.width, spr.height)
+      g.globalCompositeOperation = 'source-over'
+      pitSprites.push(spr)
     } finally {
       dpr = keep
     }
@@ -1254,6 +1280,206 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
    * positions: thin, fading ends and a fuller middle. Each has a depth, so the deep ones are
    * fainter and thinner (lost in the mist). Fine dust rides the same flow between them, and a few
    */
+  /**
+   * The energy at the bottom of the abyss (drawCoreSmoke): green smoke wisps living in the pit's
+   * own 3D space, deep in the shaft (Z in `depth`, of PIT.depth), orbiting clockwise like the void,
+   * faster nearer the middle (so the cloud winds itself into trailing arms), drifting slowly in and
+   * down. Each fades in at the edge and out at the middle or the end of its life, then starts
+   * again; lives are staggered so the whole never pulses. rho: orbit radius (world units, 1 = the
+   * wall at the mouth); size: a wisp's radius (world); spin: rad/s at rho 1; alpha: one wisp's peak.
+   * boardsGone: the pit's boards have faded out by this depth, so nothing solid tumbles there.
+   */
+  const CORE_SMOKE = { count: 48, depth: [8, 15], rho: [0.1, 1.6], size: [0.22, 0.5], spin: 0.32, drift: 0.05, sink: 0.12, life: [5, 9], alpha: 0.4, boardsGone: 10 }
+  type CoreWisp = { a: number; rho: number; z: number; r: number; rot: number; vr: number; img: number; age: number; life: number }
+  let coreWisps: CoreWisp[] = []
+  /**
+   * Space and time misbehaving down there (warpCore, drawCoreSmoke). The region round the core is
+   * bent by a turbulent lens: strips shifted by smooth noise, rows then columns, `px` at most (CSS
+   * px; `strip` device px tall), noise `scale` across the region, scrolling at `speed`; its strength
+   * swells and ebbs on slow noise. Every `fold.gap` s or so a fold surges it ×`fold.surge` over
+   * `fold.len` s. The smoke's own clock wanders between `time` rates, and dips to `fold.rewind`
+   * (a brief rewind) through a fold.
+   */
+  const CORE_WARP = { px: 10, strip: 6, scale: 2.6, speed: 0.35, fold: { gap: [6, 14], surge: 2.5, len: 1.5, rewind: -0.2 }, time: [0.4, 1.6], max: 256 }
+  let warpA: HTMLCanvasElement | null = null
+  let warpB: HTMLCanvasElement | null = null
+  let foldAt = -1
+  let foldNext = 0
+  let coreClock = 0
+  /** How far into a fold (0 none, 1 its peak), eased in and out: never a step. */
+  function foldK(t: number): number {
+    if (!foldNext) foldNext = t + span(CORE_WARP.fold.gap)
+    if (t >= foldNext && foldAt < 0) foldAt = t
+    if (foldAt < 0) return 0
+    const u = (t - foldAt) / CORE_WARP.fold.len
+    if (u >= 1) {
+      foldAt = -1
+      foldNext = t + span(CORE_WARP.fold.gap)
+      return 0
+    }
+    const k = Math.sin(Math.PI * u)
+    return k * k
+  }
+  /** Bend the pit canvas round (cx, cy) (CSS px), radius rw, by fold strength fk. */
+  function warpCore(b: CanvasRenderingContext2D, q: number, cx: number, cy: number, rw: number, t: number, fk: number): void {
+    const W = CORE_WARP
+    const R = Math.round(Math.min(W.max, rw * q))
+    if (R < 16) return
+    const N = R * 2
+    if (!warpA) {
+      warpA = document.createElement('canvas')
+      warpB = document.createElement('canvas')
+    }
+    for (const c of [warpA, warpB!]) if (c.width !== N) c.width = c.height = N
+    const A = warpA.getContext('2d')!
+    const B = warpB!.getContext('2d')!
+    const sx = Math.round(cx * q) - R
+    const sy = Math.round(cy * q) - R
+    A.globalCompositeOperation = 'copy'
+    A.drawImage(b.canvas, sx, sy, N, N, 0, 0, N, N)
+    A.globalCompositeOperation = 'source-over'
+    // Strength: swells and ebbs on its own, surging through a fold.
+    const swell = 0.35 + 0.65 * (0.5 + 0.5 * noise2(t * 0.13, 9.7))
+    const amp = W.px * q * swell * (1 + (W.fold.surge - 1) * fk)
+    const wave = (u: number, ph: number) =>
+      amp * (0.7 * noise2(u * W.scale + t * W.speed, ph + t * 0.21) + 0.3 * noise2(u * W.scale * 2.3 - t * W.speed * 1.6, ph + 4.1))
+    // Sampled at a few points across and eased between (the noise is broad, so it's the same
+    // curve), rather than worked out afresh for every strip.
+    const K = 24
+    const rowK = Array.from({ length: K + 1 }, (_, i) => wave(i / K, 1.3))
+    const colK = Array.from({ length: K + 1 }, (_, i) => wave(i / K, 7.9))
+    const off = (u: number, ph: number) => {
+      const ks = ph < 5 ? rowK : colK
+      const f = Math.min(K, Math.max(0, u * K))
+      const i = Math.min(K - 1, Math.floor(f))
+      const m = f - i
+      return ks[i] + (ks[i + 1] - ks[i]) * m * m * (3 - 2 * m)
+    }
+    const h = W.strip
+    // Rows, sideways (A to B), then columns, up and down (B to A).
+    B.clearRect(0, 0, N, N)
+    for (let y = 0; y < N; y += h) B.drawImage(warpA, 0, y, N, h + 1, off(y / N, 1.3), y, N, h + 1)
+    A.globalCompositeOperation = 'copy'
+    A.drawImage(warpB!, 0, 0)
+    A.globalCompositeOperation = 'source-over'
+    B.clearRect(0, 0, N, N)
+    for (let x = 0; x < N; x += h) B.drawImage(warpA, x, 0, h + 1, N, x, off(x / N, 7.9), h + 1, N)
+    // Feathered to nothing at its edge, so there's no seam with the unbent pit round it.
+    B.globalCompositeOperation = 'destination-in'
+    const g = B.createRadialGradient(R, R, 0, R, R, R)
+    g.addColorStop(0, 'rgba(0,0,0,1)')
+    g.addColorStop(0.55, 'rgba(0,0,0,0.85)')
+    g.addColorStop(1, 'rgba(0,0,0,0)')
+    B.fillStyle = g
+    B.fillRect(0, 0, N, N)
+    B.globalCompositeOperation = 'source-over'
+    b.setTransform(1, 0, 0, 1, 0, 0)
+    b.globalAlpha = 1
+    b.globalCompositeOperation = 'source-over'
+    b.drawImage(warpB!, sx, sy)
+  }
+  /** Soft green smoke textures (drawn `lighter`, green only, so overlaps never go white): a feathered blob broken up by broad, low noise. */
+  let coreTex: HTMLCanvasElement[] = []
+  function spawnCoreWisp(fresh: boolean): CoreWisp {
+    const C = CORE_SMOKE
+    // Seeded along three loose arms (the angle wound by the radius), so there's shape from the start.
+    const rho = fresh ? span(C.rho) : C.rho[1] * (0.75 + 0.25 * rand())
+    const arm = Math.floor(rand() * 3)
+    return {
+      a: arm * 2.094 - rho * 1.1 + (rand() - 0.5) * 0.7,
+      rho,
+      z: span(C.depth),
+      r: span(C.size),
+      rot: rand() * Math.PI * 2,
+      vr: (rand() - 0.5) * 0.5,
+      img: Math.floor(rand() * 4),
+      age: fresh ? rand() * C.life[1] : 0,
+      life: span(C.life)
+    }
+  }
+  function drawCoreSmoke(b: CanvasRenderingContext2D, q: number, proj: (X: number, Y: number, Z: number) => [number, number, number], dt: number, boost: number): void {
+    const C = CORE_SMOKE
+    if (!coreTex.length) {
+      // The accent's own hue (the theme's mint), just darker: overlaps add up toward the accent, not lime or white.
+      const [r, g, bl] = [Math.round(ar * 0.6), Math.round(ag * 0.7), Math.round(ab * 0.68)]
+      const N = 64
+      coreTex = [0, 1, 2, 3].map((k) => {
+        const c = document.createElement('canvas')
+        c.width = c.height = N
+        const x = c.getContext('2d')!
+        const img = x.createImageData(N, N)
+        for (let j = 0; j < N; j++)
+          for (let i = 0; i < N; i++) {
+            const u = (i + 0.5) / N - 0.5
+            const v = (j + 0.5) / N - 0.5
+            const d = Math.hypot(u, v) * 2
+            const n = 0.5 + 0.5 * (0.65 * noise2(u * 3.2 + k * 7.1, v * 3.2 - k * 3.3) + 0.35 * noise2(u * 7 + k * 2.3, v * 7 + 5.1))
+            const fall = Math.max(0, 1 - d)
+            const al = Math.pow(fall, 1.6) * Math.min(1, Math.max(0, n * 1.5 - 0.2))
+            const o = (j * N + i) * 4
+            img.data[o] = r
+            img.data[o + 1] = g
+            img.data[o + 2] = bl
+            img.data[o + 3] = Math.round(255 * al)
+          }
+        x.putImageData(img, 0, 0)
+        return c
+      })
+    }
+    if (!coreWisps.length) coreWisps = Array.from({ length: reduced ? 8 : C.count }, () => spawnCoreWisp(true))
+    // A faint, steady glow under the middle.
+    const [gx, gy, gs] = proj(0, 0, C.depth[1])
+    const gr = gs * 1.2
+    b.setTransform(q, 0, 0, q, gx * q, gy * q)
+    b.globalCompositeOperation = 'lighter'
+    const g = b.createRadialGradient(0, 0, 0, 0, 0, gr)
+    g.addColorStop(0, col(0.1 * pit * (1 + boost)))
+    g.addColorStop(0.5, col(0.035 * pit))
+    g.addColorStop(1, col(0))
+    b.fillStyle = g
+    b.fillRect(-gr, -gr, gr * 2, gr * 2)
+    // Its own clock: drifting in and out of slow motion, and through a fold a brief rewind.
+    const W = CORE_WARP
+    coreClock += dt
+    const fk = reduced ? 0 : foldK(coreClock)
+    const rate = W.time[0] + (W.time[1] - W.time[0]) * (0.5 + 0.5 * noise2(coreClock * 0.09, 3.3))
+    const ldt = dt * (rate + (W.fold.rewind - rate) * fk)
+    // Deepest first, so the nearer ones lie over them.
+    coreWisps.sort((p, o) => o.z - p.z)
+    for (let i = 0; i < coreWisps.length; i++) {
+      let w = coreWisps[i]
+      w.age = Math.max(0, w.age + ldt)
+      // Clockwise on screen, faster near the middle; drifting in and a little deeper.
+      w.a += (C.spin / (w.rho + 0.15)) * ldt
+      w.rho = Math.min(C.rho[1] * 1.1, Math.max(0, w.rho - C.drift * ldt * (0.5 + w.rho)))
+      w.z = Math.max(C.depth[0] * 0.9, Math.min(PIT.depth, w.z + C.sink * ldt))
+      w.rot += w.vr * ldt
+      if (w.age > w.life || w.rho < 0.06) w = coreWisps[i] = spawnCoreWisp(false)
+      const fin = Math.min(1, w.age / 1.2)
+      const fout = Math.min(1, (w.life - w.age) / 1.5, w.rho / 0.15)
+      const life = fin * fin * (3 - 2 * fin) * Math.max(0, fout)
+      // Lost in the deep: dimmer the further down.
+      const fog = Math.exp(-0.12 * (w.z - C.depth[0]))
+      const al = C.alpha * pit * life * fog * (1 + 0.6 * boost)
+      if (al < 0.004) continue
+      const X = Math.cos(w.a) * w.rho
+      const Y = Math.sin(w.a) * w.rho
+      const [x, y, sc] = proj(X, Y, w.z)
+      const rad = w.r * sc
+      if (rad < 1) continue
+      // Stretched along its orbit (the tangent), so it streams rather than sits.
+      b.setTransform(q, 0, 0, q, x * q, y * q)
+      b.rotate(w.a + Math.PI / 2)
+      b.scale(1.9, 0.75)
+      b.rotate(w.rot)
+      b.globalAlpha = Math.min(1, al)
+      b.drawImage(coreTex[w.img], -rad, -rad, rad * 2, rad * 2)
+    }
+    b.globalAlpha = 1
+    b.globalCompositeOperation = 'source-over'
+    // And the space round it bends.
+    if (!reduced) warpCore(b, q, gx, gy, 1.8 * proj(1, 0, C.depth[0])[2], coreClock, fk)
+  }
   /** The pit's lights: the accent lifted, still green (hot() goes nearly white). */
   const lit = (a: number) => `rgba(${Math.min(255, ar + 45)},${Math.min(255, ag + 25)},${Math.min(255, ab + 45)},${a})`
   /**
@@ -1341,6 +1567,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       if (m.age < 0) continue
       siphonStep(m, ix, iy, R, dt, t, 0.85)
       const al = 0.7 * Math.min(1, m.age / 0.25) * fog(m.z) * pit
+      // Deep down they all converge on the sink, adding up: green there (no lifted cores), so the centre never flares white.
       if (m.z > SIPHON.zMax || m.age > m.life || al < 0.01) {
         motes[i] = spawnMote(sw, sh, ix, iy)
         continue
@@ -1352,7 +1579,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
         b.arc(SIPHON_AT[0], SIPHON_AT[1], sz * 3, 0, Math.PI * 2)
         b.fill()
       }
-      b.fillStyle = lit(al)
+      b.fillStyle = m.z > 3 ? col(Math.min(0.35, al)) : lit(al)
       b.beginPath()
       b.arc(SIPHON_AT[0], SIPHON_AT[1], sz, 0, Math.PI * 2)
       b.fill()
@@ -1411,7 +1638,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       }
       // A hot core along the front.
       curve(0, third)
-      b.strokeStyle = fade(0, third, Math.min(1, a * (p.hot ? 1.2 : 0.9)), 0, lit)
+      b.strokeStyle = fade(0, third, Math.min(1, a * (p.hot ? 1.2 : 0.9)), 0, p.z > 3 ? col : lit)
       b.lineWidth = Math.max(0.25, W0 * 0.45)
       b.stroke()
       // Now and then a hair-fine strand beside it, so some read as twisted energy.
@@ -1437,34 +1664,54 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
    * pull and spiralled down into the intake, and a few glyphs tumbling off. ~110 small shapes.
    */
   /** minR: the size it plays at however small the window has got by then (px). */
-  const BURST = { ms: 2400, cols: 5, rows: 3, sparks: 44, glyphs: 9, puffs: 36, ring: 4.5, light: 3, minR: 80 }
+  const BURST = { ms: 2400, cols: 5, rows: 3, sparks: 44, glyphs: 9, ring: 4.5, light: 3, minR: 80 }
   /**
    * The smoke: puffs of the pit's own smoke texture thrown out by the blast, then taken by the
    * pit's current like the rain (drawFreeDrop): pulled in and swirled round, sinking in depth and
    * drawn in perspective toward the sink, stretched along their flow. Hot (lit, tinted) at first,
    * dark smoke after.
    */
-  type Puff = { x: number; y: number; vx: number; vy: number; z: number; r: number; t0: number; life: number; rot: number; seed: number; img: number }
+  /**
+   * drag: how fast its push dies (1/s; the blast's puffs race out and slow on a blast curve);
+   * vr: how fast it rolls (rad/s); spread: how fast it keeps swelling, and thinning, after (1/s).
+   */
+  type Puff = { x: number; y: number; vx: number; vy: number; z: number; r: number; t0: number; life: number; rot: number; seed: number; img: number; drag?: number; vr?: number; spread?: number }
   /**
    * The smoke's own puffs (not the pit's ring of mist): 4 billows from the browser's fractal noise
    * (5 octaves), each a lumpy blob, dense in the middle and wispy at the edge, in two versions:
    * its dark body, and the rim on one side (+x) lit, so a puff turned to face the light reads
    * as a rounded billow lit from there rather than a flat sheet.
    */
+  /**
+   * The burst's smoke (startBurst): tau is the blast curve's time constant (s); spread how fast
+   * it keeps swelling and thinning after (1/s). Per tier: count, reach and size (× the burst's
+   * radius), life (s), and whether it's a small ragged tuft.
+   */
+  const SMOKE = {
+    tau: 0.11,
+    spread: 0.22,
+    tiers: [
+      { n: 8, reach: [0.08, 0.3], size: [0.42, 0.55], life: [1.5, 1.9], tuft: false },
+      { n: 24, reach: [0.3, 0.8], size: [0.3, 0.42], life: [1.2, 1.6], tuft: false },
+      { n: 18, reach: [0.7, 1.15], size: [0.12, 0.2], life: [0.7, 1.1], tuft: true }
+    ]
+  }
+  /** Texture variants: 4 billows, 2 tufts. */
+  const PUFF_KINDS = 6
   let puffBody: HTMLCanvasElement[] = []
   let puffRim: HTMLCanvasElement[] = []
   let puffLoading = false
   function buildPuffSvg(): void {
     puffLoading = true
-    const N = 128
+    const N = 256
     const [lr, lg, lb] = [Math.min(255, ar + 60), Math.min(255, ag + 40), Math.min(255, ab + 60)].map((c) => (c / 255).toFixed(3))
     const [dr, dg, db] = FOG_RGB.map((c) => (c / 255).toFixed(3))
     // Masks: the body a soft disc a little off-round; the rim a crescent hugging its +x side.
     const body = "<radialGradient id='g' cx='0.5' cy='0.5' r='0.5'><stop offset='0' stop-color='#fff'/><stop offset='0.55' stop-color='#fff' stop-opacity='0.85'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient>"
     const rim = "<radialGradient id='g' cx='0.36' cy='0.5' r='0.62'><stop offset='0.45' stop-color='#fff' stop-opacity='0'/><stop offset='0.72' stop-color='#fff' stop-opacity='1'/><stop offset='0.86' stop-color='#fff' stop-opacity='0.5'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient>"
-    const make = (seed: number, mask: string, rgb: string[], gain: string) =>
+    const make = (seed: number, mask: string, rgb: string[], gain: string, freq: number) =>
       `<svg xmlns='http://www.w3.org/2000/svg' width='${N}' height='${N}'><defs>` +
-      `<filter id='f' x='0' y='0' width='100%' height='100%'><feTurbulence type='fractalNoise' baseFrequency='0.045' numOctaves='5' seed='${seed}'/>` +
+      `<filter id='f' x='0' y='0' width='100%' height='100%'><feTurbulence type='fractalNoise' baseFrequency='${freq}' numOctaves='5' seed='${seed}'/>` +
       `<feColorMatrix type='matrix' values='0 0 0 0 ${rgb[0]}  0 0 0 0 ${rgb[1]}  0 0 0 0 ${rgb[2]}  ${gain}'/></filter>${mask}<mask id='m'><rect width='100%' height='100%' fill='url(#g)'/></mask></defs>` +
       `<rect width='100%' height='100%' filter='url(#f)' mask='url(#m)'/></svg>`
     const load = (svg: string, done: (c: HTMLCanvasElement) => void) => {
@@ -1479,17 +1726,21 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     }
     const bodies: HTMLCanvasElement[] = []
     const rims: HTMLCanvasElement[] = []
-    let left = 8
+    let left = PUFF_KINDS * 2
     const fin = () => {
       if (--left === 0) {
         puffBody = bodies
         puffRim = rims
       }
     }
-    for (let i = 0; i < 4; i++) {
+    // 0-3 billows (curly, broken edges: a steep threshold on the noise), 4-5 tufts (finer and
+    // harder still), for the ragged edge of the cloud.
+    for (let i = 0; i < PUFF_KINDS; i++) {
       const seed = 23 + i * 17
-      load(make(seed, body, [dr, dg, db], '3 0 0 0 -0.9'), (c) => ((bodies[i] = c), fin()))
-      load(make(seed, rim, [lr, lg, lb], '3.4 0 0 0 -1.3'), (c) => ((rims[i] = c), fin()))
+      const tuft = i >= 4
+      const freq = tuft ? 0.1 : 0.06
+      load(make(seed, body, [dr, dg, db], tuft ? '5 0 0 0 -2.3' : '4.2 0 0 0 -1.6', freq), (c) => ((bodies[i] = c), fin()))
+      load(make(seed, rim, [lr, lg, lb], tuft ? '5.4 0 0 0 -2.6' : '4.4 0 0 0 -1.9', freq), (c) => ((rims[i] = c), fin()))
     }
   }
   let puffs: Puff[] = []
@@ -1590,30 +1841,38 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     burstBits = many ? shatter(fxBurst.corners, ox, oy, k) : []
     burstSparks = Array.from({ length: Math.round(BURST.sparks * many) }, () => fling([380, 1100], [0.25, 0.6], [0, 0], [0, 0]))
     burstGlyphs = Array.from({ length: Math.round(BURST.glyphs * many) }, () => fling([90, 260], [0.3, 0.55], [0, 0], [0, 0], GLYPHS[Math.floor(rand() * GLYPHS.length)]))
-    // The smoke: thrown out from round the middle (the outer puffs a beat later and faster), so it
-    // billows unevenly before the current takes it.
+    // The smoke: every puff born tiny at the blast within its first moments, then racing out on a
+    // blast curve (fast, then slowing: its push dies at `drag`, so it travels `reach` in all) and
+    // growing with it, before the current takes it. Three scales: a dense dark core, lumpy billows
+    // round it, and small ragged tufts thrown furthest. Each rolls on its own (the small ones
+    // faster) and keeps spreading, thinner, as it goes.
     const R = Math.max(fxBurst.r, BURST.minR)
-    puffs = Array.from({ length: reduced ? 4 : BURST.puffs }, (_, i) => {
-      const outer = i / BURST.puffs
-      const a = rand() * Math.PI * 2
-      const sp = R * (0.5 + 1.3 * outer) * (0.6 + 0.7 * rand())
-      return {
-        x: x + (rand() - 0.5) * R * 0.3,
-        y: y + (rand() - 0.5) * R * 0.3,
-        vx: Math.cos(a) * sp,
-        vy: Math.sin(a) * sp * waveAsp,
-        // Layered in depth: further ones smaller, slower and darker, parting with the parallax.
-        z: 1 + rand() * 1.2,
-        r: R * (0.18 + 0.22 * rand()) * (1.15 - 0.3 * outer),
-        // Born from the middle out over the first quarter second.
-        t0: outer * 0.22 + rand() * 0.04,
-        // Gone (faded) well before the burst ends, so nothing is cut off.
-        life: Math.min(1.4 + rand() * 0.6, BURST.ms / 1000 - 0.15 - (outer * 0.22 + 0.04)),
-        rot: rand() * Math.PI * 2,
-        seed: rand() * 100,
-        img: Math.floor(rand() * 4)
-      }
-    })
+    const drag = 1 / SMOKE.tau
+    puffs = SMOKE.tiers.flatMap((tier) =>
+      Array.from({ length: reduced ? 1 : tier.n }, () => {
+        const a = rand() * Math.PI * 2
+        const reach = R * span(tier.reach)
+        const r = R * span(tier.size)
+        return {
+          x: x + (rand() - 0.5) * R * 0.1,
+          y: y + (rand() - 0.5) * R * 0.1,
+          vx: Math.cos(a) * reach * drag,
+          vy: Math.sin(a) * reach * drag * waveAsp,
+          // Layered in depth: further ones smaller, slower and darker, parting with the parallax.
+          z: 1 + rand() * 1.1,
+          r,
+          t0: rand() * 0.06,
+          // Gone (faded) well before the burst ends, so nothing is cut off.
+          life: Math.min(span(tier.life), BURST.ms / 1000 - 0.25),
+          rot: rand() * Math.PI * 2,
+          seed: rand() * 100,
+          img: tier.tuft ? 4 + Math.floor(rand() * 2) : Math.floor(rand() * 4),
+          drag,
+          vr: (rand() < 0.5 ? -1 : 1) * (0.3 + 0.5 * rand()) * Math.sqrt((0.3 * R) / r),
+          spread: SMOKE.spread
+        }
+      })
+    )
     // Back to front, so the near ones overlap the far ones.
     puffs.sort((p, q) => q.z - p.z)
     // A little of it stays behind, circling in the abyss.
@@ -1635,8 +1894,9 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
    * drawn offset by the canvas's top-left (ox, oy).
    */
   function drawPuff(b: CanvasRenderingContext2D, p: Puff, age: number, dt: number, f: PuffField, ox: number, oy: number, lx: number, ly: number, rimA: number, bodyA: number, orbit = false): void {
-    // Any push it started with dies off; the current takes over.
-    const drag = Math.exp(-3 * dt)
+    // Any push it started with dies off (the blast's on its own curve); the current takes over.
+    const drag = Math.exp(-(p.drag ?? 3) * dt)
+    if (p.vr) p.rot += p.vr * dt
     p.vx *= drag
     p.vy *= drag
     const rx = p.x - f.sx
@@ -1664,8 +1924,12 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     const qx = f.sx + (p.x - f.sx) / p.z - ox
     const qy = f.sy + (p.y - f.sy) / p.z - oy
     const u = age / p.life
-    // Swells from a fraction of its size and fades in: no cloud snapping on at once.
-    const grow = 0.15 + 0.85 * (1 - Math.pow(1 - Math.min(1, age / 0.3), 3))
+    // Swells from a fraction of its size and fades in: no cloud snapping on at once. The blast's
+    // puffs grow with their own flight (out on the blast curve), then keep spreading, thinner.
+    const grow = p.drag
+      ? (0.1 + 0.9 * (1 - Math.exp(-age * p.drag))) * (1 + (p.spread ?? 0) * age)
+      : 0.15 + 0.85 * (1 - Math.pow(1 - Math.min(1, age / 0.3), 3))
+    const thin = p.spread ? Math.pow(1 + p.spread * age, -1.2) : 1
     const rad = (p.r * grow) / p.z
     const v = Math.hypot(p.vx, p.vy)
     const stretch = 1 + Math.min(0.6, 0.0025 * v)
@@ -1673,8 +1937,8 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     const fadeOut = Math.min(1, (1 - u) / 0.4)
     const fin = Math.min(1, age / 0.25)
     const life = fin * fin * (3 - 2 * fin) * fadeOut * fadeOut * (3 - 2 * fadeOut) * Math.exp(-PHYS.fadeZ * (p.z - 1))
-    const body = puffBody.length ? puffBody[p.img] : pitSmoke[0]
-    const rim = puffRim.length ? puffRim[p.img] : null
+    const body = puffBody.length ? puffBody[p.img % puffBody.length] : pitSmoke[0]
+    const rim = puffRim.length ? puffRim[p.img % puffRim.length] : null
     b.save()
     b.translate(qx, qy)
     b.rotate(ang)
@@ -1684,14 +1948,14 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     b.globalCompositeOperation = 'source-over'
     b.save()
     b.rotate(p.rot)
-    b.globalAlpha = Math.min(1, bodyA * life * (1.15 - 0.25 * (p.z - 1)))
+    b.globalAlpha = Math.min(1, bodyA * life * thin * (1.15 - 0.25 * (p.z - 1)))
     b.drawImage(body, -rad, -rad, rad * 2, rad * 2)
     b.restore()
     if (rim && rimA > 0.005) {
       b.globalCompositeOperation = 'lighter'
       b.rotate(Math.atan2(ly - oy - qy, lx - ox - qx))
       const rimIn = Math.min(1, age / 0.15)
-      b.globalAlpha = Math.min(1, rimA * life * rimIn * rimIn * (3 - 2 * rimIn))
+      b.globalAlpha = Math.min(1, rimA * life * thin * rimIn * rimIn * (3 - 2 * rimIn))
       b.drawImage(rim, -rad, -rad, rad * 2, rad * 2)
     }
     b.restore()
@@ -1837,8 +2101,12 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
         if (age <= 0 || age >= p.life || p.z > PHYS.zMax) continue
         // Hot for its first moments, then it cools to smoke: its rim (lit from the blast, turned
         // to face it) is bright while hot and the flash is up, a faint glow after.
-        const hot = Math.max(0, 1 - age / 0.35)
-        drawPuff(b, p, age, dt, f, ox, oy, x + ox, y + oy, (0.06 + 0.28 * Math.max(hot, fl)) * end, (0.35 + 0.45 * (1 - hot)) * end)
+        const hot = Math.max(0, 1 - age / 0.4)
+        // Lit from inside by the fireball: strongest on the puffs nearest it, falling off outward
+        // (their far sides stay dark, so each billow has a lit and a shadowed side).
+        const near = Math.exp(-Math.hypot(p.x - x - ox, p.y - y - oy) / (R * 0.8))
+        const glow = 0.04 + 0.3 * Math.max(hot, fl) * (0.25 + 0.75 * near)
+        drawPuff(b, p, age, dt, f, ox, oy, x + ox, y + oy, glow * end, (0.4 + 0.45 * (1 - hot)) * end)
       }
       b.globalAlpha = 1
       b.globalCompositeOperation = 'lighter'
@@ -1963,8 +2231,10 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     }
     b.globalCompositeOperation = 'source-over'
     // The veil over them: dark smoke and a thin wisp turning with the pit, thickening as they sink.
+    // Eased in, and out over the burst's last 0.8s (the pit stays open after, so a cut would show).
     b.setTransform(q, 0, 0, q, 0, 0)
-    const veil = Math.min(1, T / 0.35) * pit
+    const veilOut = Math.min(1, Math.max(0, (BURST.ms / 1000 - T) / 0.8))
+    const veil = Math.min(1, T / 0.35) * veilOut * veilOut * (3 - 2 * veilOut) * pit
     const R = Math.max(fxBurst.r, BURST.minR) * 2.6
     drawMist(b, bx - ox, by - oy, R, t * 0.5, 0.45 * veil, false)
     drawMist(b, bx - ox, by - oy, R * 1.3, -t * 0.35 + 1.7, 0.14 * veil, true)
@@ -2001,7 +2271,9 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     const y0 = box ? box[1] : fxPit.y0 - m
     const sw = box ? box[2] : fxPit.x1 - fxPit.x0 + m * 2
     const sh = box ? box[3] : fxPit.y1 - fxPit.y0 + m * 2
-    const q = pitDpr()
+    // Full resolution while it's watched (a switch, a burst); at rest, behind the terminal, the
+    // backdrop's own (its two full passes a frame are most of its cost).
+    const q = document.documentElement.classList.contains('is-hinging') || burstAlive(now) ? pitDpr() : dpr
     const bw = Math.ceil(sw * q)
     const bh = Math.ceil(sh * q)
     const placed = `${x0},${y0},${sw},${sh}`
@@ -2048,6 +2320,13 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   let tunMask: HTMLCanvasElement | null = null
   /** The tunnel is drawn here at 1x (it's made of the backdrop, which is only 1.5x) and scaled up once. */
   let tunBuf: HTMLCanvasElement | null = null
+  /** What tunSrc was built for (it only changes with the pit's box, the resolution or the board). */
+  let tunSrcKey = ''
+  let tunSrcLayer: HTMLCanvasElement | null = null
+  /** The stamps' last redraw: its parallax, and whether this frame may reuse it. */
+  let tunPx = NaN
+  let tunPy = NaN
+  let tunSkip = false
   /**
    * The tunnel (PIT_TUNNEL): the backdrop under the pit, copied and feathered once a frame, then
    * stamped smaller and smaller, each turned further, about the vanishing point (which shifts less
@@ -2081,31 +2360,52 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       m.fillStyle = g
       m.fillRect(-1, -1, 2, 2)
     }
-    const src = tunSrc.getContext('2d')!
     // In layer space (no parallax at all): the far board and the base board, as drawFar/drawBase do.
     const lx = Math.round((pitOX + OVERSCAN) * dpr)
     const ly = Math.round((pitOY + OVERSCAN) * dpr)
-    src.clearRect(0, 0, w, h)
-    // The crisp board only: the far layer's blurred, grainy pieces read as clouds flashing in and
-    // out as the stamps turn past each other.
-    if (staticLayer) {
-      src.globalAlpha = 0.85
-      src.drawImage(staticLayer, lx, ly, w, h, 0, 0, w, h)
-      src.globalAlpha = 1
+    // Built once for where the pit is (it's the still board under it), not every frame.
+    const key = `${w},${h},${lx},${ly}`
+    const fresh = key !== tunSrcKey || staticLayer !== tunSrcLayer
+    if (fresh) {
+      tunSrcKey = key
+      tunSrcLayer = staticLayer
+      const src = tunSrc.getContext('2d')!
+      src.clearRect(0, 0, w, h)
+      // The crisp board only: the far layer's blurred, grainy pieces read as clouds flashing in and
+      // out as the stamps turn past each other.
+      if (staticLayer) {
+        src.globalAlpha = 0.85
+        src.drawImage(staticLayer, lx, ly, w, h, 0, 0, w, h)
+        src.globalAlpha = 1
+      }
+      src.globalCompositeOperation = 'destination-in'
+      src.drawImage(tunMask!, 0, 0)
+      src.globalCompositeOperation = 'source-over'
     }
-    src.globalCompositeOperation = 'destination-in'
-    src.drawImage(tunMask!, 0, 0)
-    src.globalCompositeOperation = 'source-over'
     // No base copy: the pit canvas is clear there, so the real backdrop shows through, seamlessly.
     const tq = Math.min(1, q)
     const tw = Math.ceil(sw * tq)
     const th = Math.ceil(sh * tq)
     tunBuf ??= document.createElement('canvas')
+    let sized = false
     if (tunBuf.width !== tw || tunBuf.height !== th) {
       tunBuf.width = tw
       tunBuf.height = th
+      sized = true
     }
     const out = b
+    // The stamps turn slowly (well under a pixel a frame), so while nothing else moves them (no
+    // switch, no burst, the parallax still) every other frame reuses the last redraw.
+    const still = Math.abs(px - tunPx) * DEPTH.near < 0.3 && Math.abs(py - tunPy) * DEPTH.near < 0.3
+    const calm = still && !fresh && !sized && !document.documentElement.classList.contains('is-hinging') && !burstAlive(performance.now())
+    tunSkip = calm && !tunSkip
+    if (tunSkip) {
+      out.setTransform(1, 0, 0, 1, 0, 0)
+      out.drawImage(tunBuf, 0, 0, tw, th, 0, 0, out.canvas.width, out.canvas.height)
+      return
+    }
+    tunPx = px
+    tunPy = py
     b = tunBuf.getContext('2d')!
     b.setTransform(1, 0, 0, 1, 0, 0)
     b.clearRect(0, 0, tw, th)
@@ -2182,15 +2482,21 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
     b.setTransform(t0)
   }
   function drawPit(now: number, dt: number): void {
-    // TEMP (debug): with the active window hidden (App's HIDE button), hold the pit open over the stage.
-    const dbg = document.documentElement.classList.contains('dbg-hide-stage')
-    if (dbg) {
-      const r = stageRect()
-      if (r && !document.documentElement.classList.contains('is-hinging')) Object.assign(fxPit, { x0: r.left, y0: r.top, x1: r.right, y1: r.bottom })
-    }
-    const target = dbg ? 1 : Math.max(fxPit.s, burstAlive(now) ? 0.9 : 0)
-    // Opens in ~0.15s, closes over ~0.45s after the window is gone.
+    // Always open behind the big terminal (it's a little see-through), over the stage's box: from
+    // the cached rect at rest, from Stage mid-switch (the same rect, so nothing moves at the seam).
+    const r = stageRect()
+    if (r && !document.documentElement.classList.contains('is-hinging')) Object.assign(fxPit, { x0: r.left, y0: r.top, x1: r.right, y1: r.bottom })
+    // At startup it waits for its boards and smoke (built a couple of seconds in, off the load),
+    // then fades in slowly on a smoothstep, so it never appears half-drawn or all at once. If the
+    // smoke never loads it opens anyway after a few seconds, without it.
+    if (!pitReadyAt && pitSprites.length && (pitSmoke.length || now > 8000)) pitReadyAt = now
+    const fadeIn = pitReadyAt ? Math.min(1, (now - pitReadyAt) / PIT_FADE_IN) : 0
+    const rest = PIT_REST * fadeIn * fadeIn * (3 - 2 * fadeIn)
+    const target = Math.max(rest, fxPit.s, burstAlive(now) ? 0.9 : 0)
     pit += (target - pit) * (1 - Math.exp(-dt / (target > pit ? 0.06 : 0.35)))
+    // The pull on boards and points: on with a switch or a burst, eased off after (as the pit was).
+    const pullTarget = Math.max(fxPit.s, burstAlive(now) ? 0.9 : 0)
+    pitPull += (pullTarget - pitPull) * (1 - Math.exp(-dt / (pullTarget > pitPull ? 0.06 : 0.35)))
     if (pit < 0.01) {
       pit = 0
       pitOpenAt = 0
@@ -2283,7 +2589,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       const [x, y, s] = proj(Math.cos(p.a) * p.rho, Math.sin(p.a) * p.rho, p.z)
       const k = (s / S) * PIT.size / q
       // Fade in at the mouth (it comes back from up there) and into the dark at the bottom.
-      const a = Math.min(1, (p.z - PIT.top) / 0.6) * Math.min(1, (PIT.depth - p.z) / 3) * 0.75 * Math.exp(-(p.z - PIT.top) * 0.22)
+      const a = Math.min(1, (p.z - PIT.top) / 0.6) * Math.min(1, Math.max(0, (CORE_SMOKE.boardsGone - p.z) / 4)) * 0.75 * Math.exp(-(p.z - PIT.top) * 0.22)
       if (a <= 0.01) continue
       b.globalAlpha = a
       // Lying along the wall: seen edge-on across the shaft (squashed along the radius),
@@ -2297,6 +2603,9 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
       b.drawImage(spr, -spr.width / 2, -spr.height / 2)
     }
     while (fog < PIT_FOG.length) fogFloor(PIT_FOG[fog++])
+    // The energy at the very bottom, under everything falling through.
+    drawCoreSmoke(b, q, proj, dt, burstAlive(now) ? Math.max(0, 1 - (now - fxBurst.at) / 900) : 0)
+    b.setTransform(q, 0, 0, q, 0, 0)
     b.setTransform(q, 0, 0, q, 0, 0)
     b.globalAlpha = 1
 
@@ -2716,7 +3025,9 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
         }
         d.y += d.v * dt
         // Near the open pit (its nearest glyph within reach), it's let go to fall into it.
-        if (field && freed[z] < PHYS.cap) {
+        // While the abyss fades in at startup, columns join the pull a few at a time (each at its
+        // own point in the fade), not all at once the moment it's ready.
+        if (field && freed[z] < PHYS.cap && (i * 0.618034) % 1 < pit) {
           // Only rain on its way in (or only just past the sink, still pulled straight in), so a
           // column is always drawn in head first.
           if (d.y < field.sy + 0.25 * field.R0 && Math.hypot(d.x - field.sx, d.y - field.sy) < field.Rf) {
@@ -3079,7 +3390,7 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   }
   /** Once a frame (in the back pass): every point placed, the pull stepped, links snapped or re-formed, strands sprung. */
   function stepConstellation(dt: number): void {
-    const box = !reduced && pit > 0.05 && pitBox ? pitBox : null
+    const box = !reduced && pitPull > 0.05 && pitBox ? pitBox : null
     const scx = box ? box[0] + box[2] / 2 : 0
     const scy = box ? box[1] + box[3] / 2 : 0
     for (let i = 0; i < stars.length; i++) {
@@ -3675,13 +3986,20 @@ export function startMatrix(canvas: HTMLCanvasElement, opts: Opts): MatrixFx {
   // which reads as stutter. All motion is time-based, so speed doesn't depend on the refresh rate.
   /** During a Hacker switch the backdrop draws every other frame: it costs most then (it's
       composited under the flying 3D layers), and at 30fps behind all that motion it doesn't show. */
-  let skipFrame = false
+  let frameBudget = 0
+  let lastTick = 0
   function loop(now: number): void {
     if (stopped) return
     raf = requestAnimationFrame(loop)
-    if (document.documentElement.classList.contains('is-hinging') && (skipFrame = !skipFrame)) return
-    // Not looking (another app has focus): half the frames.
-    if (!document.hasFocus() && (skipFrame = !skipFrame)) return
+    // At most ~60 a second (what it's tuned for), however fast the screen refreshes (a 120Hz
+    // display would otherwise draw it all twice as often); ~30 during a switch (the flying windows
+    // get the time) or while another app has focus. Paced by a time budget, so a 60Hz screen
+    // still draws every frame and odd rates average out.
+    const step = document.documentElement.classList.contains('is-hinging') || !document.hasFocus() ? 1000 / 30 : 1000 / 60
+    frameBudget = Math.min(step * 2, frameBudget + (now - lastTick))
+    lastTick = now
+    if (frameBudget < step - 2) return
+    frameBudget -= step
     const dt = (now - last) / 1000
     last = now
     // Real elapsed time, so a late frame jumps ahead instead of slowing everything down.

@@ -4051,11 +4051,20 @@ textarea.json {
   background: rgba(1, 6, 3, 0.9);
 }
 
-/* ...while every reading surface stays solid: code is never drawn over circuitry. */
-[data-fx='matrix'] .stage,
-[data-fx='matrix'] .mini,
-[data-fx='matrix'] .flight-plate {
+/* ...while the reading surfaces stay dark: the thumbnails solid, and the big terminal (and the
+   plate a flying window carries, so it lands looking the same) just see-through enough that the
+   board faintly moves behind the code. --stage-solid is how solid: higher is subtler. */
+[data-fx='matrix'] {
+  --stage-solid: 86%;
+}
+
+[data-fx='matrix'] .mini {
   background: var(--term-bg);
+}
+
+[data-fx='matrix'] .stage,
+[data-fx='matrix'] .flight-plate {
+  background: color-mix(in srgb, var(--term-bg) var(--stage-solid), transparent);
 }
 
 [data-fx='matrix'] .bb-card {
@@ -4470,7 +4479,7 @@ textarea.json {
 [data-fx='matrix'] .stage {
   background:
     linear-gradient(to bottom, rgba(140, 255, 180, 0.035), transparent 22%),
-    var(--term-bg);
+    color-mix(in srgb, var(--term-bg) var(--stage-solid), transparent);
   box-shadow:
     0 0 0 1px color-mix(in srgb, var(--active-c) 22%, transparent),
     0 0 34px -6px color-mix(in srgb, var(--active-c) 55%, transparent),
@@ -4517,7 +4526,7 @@ textarea.json {
   background:
     linear-gradient(color-mix(in srgb, var(--accent) calc(7% * (1 - var(--bay-solid, 0))), transparent) 1px, transparent 1px) 0 0 / 100% 40px,
     linear-gradient(90deg, color-mix(in srgb, var(--accent) calc(7% * (1 - var(--bay-solid, 0))), transparent) 1px, transparent 1px) 0 0 / 40px 100%,
-    linear-gradient(color-mix(in srgb, var(--term-bg) calc(100% * var(--bay-solid, 0)), transparent), color-mix(in srgb, var(--term-bg) calc(100% * var(--bay-solid, 0)), transparent)),
+    linear-gradient(color-mix(in srgb, var(--term-bg) calc(var(--stage-solid) * var(--bay-solid, 0)), transparent), color-mix(in srgb, var(--term-bg) calc(var(--stage-solid) * var(--bay-solid, 0)), transparent)),
     radial-gradient(ellipse at center, rgba(1, 6, 3, 0.15), rgba(1, 6, 3, 0.55));
 }
 
